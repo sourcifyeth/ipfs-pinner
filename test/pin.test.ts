@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { listManifests, readEntries } from '../src/manifest.js';
 import { type Cursor, cursorKey, pin } from '../src/pin.js';
 import { buildFile, cidToString } from '../src/unixfs.js';
-import { PINNED_METADATA, addFixtureRows, config, reachable, setup } from './helpers.js';
+import { PINNED_METADATA, addFixtureRows, config, reachable, setup, sha256 } from './helpers.js';
 
 /** Every row that must be pinned, as "table/key" -> CID. */
 function expectedCids(source: ReturnType<typeof setup>['source']): Map<string, string> {
@@ -141,4 +141,15 @@ test('only skipped rows: no CAR file, but the cursor moves past them', async () 
   assert.equal(result.counts['skipped:not-solidity'], 1);
   const cursor = await t.state.read<Cursor>(cursorKey('incremental'));
   assert.equal(cursor?.positions.compiled_contracts_metadata, '2026-02-01T00:00:00.000Z');
+});
+
+test('incremental: a pin request pins rows that changed without a new created_at', async () => {
+  const t = setup();
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  t.source.add('sources', sha256('old'), 'old', '2025-01-01T00:00:00.000Z');
+  await t.state.write('pin/requests/repaired.json', { table: 'sources', keys: [sha256('old')] });
+  const result = await pin({ ...t, config: settings });
+  assert.deepEqual((await readEntries(t.state, result.cars[0])).map((e) => e.key), [sha256('old')]);
+  assert.deepEqual(await t.state.list('pin/requests/'), []);
+  assert.deepEqual(await t.state.list('pin/done/'), ['pin/done/repaired.json']);
 });

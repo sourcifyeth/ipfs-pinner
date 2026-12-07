@@ -38,3 +38,14 @@ test('CID text and bytes convert both ways', () => {
   assert.equal(cidToString(cidFromString(cid)), cid);
   assert.throws(() => cidFromString('Qm0invalid'));
 });
+
+test('the root CID equals Kubo\'s for the same folder tree', () => {
+  // Kubo 0.43.1, on a folder 000000/000000 … 000002/000004 with the same files:
+  //   ipfs add -r -Q --cid-version=0 --raw-leaves=false --chunker=size-262144 tree
+  const path = join(mkdtempSync(join(tmpdir(), 'car-')), 'kubo.car');
+  const car = new CarBuilder(path);
+  for (let i = 0; i < 2005; i++) {
+    car.addFile(Buffer.from(i === 7 ? 'x'.repeat(600000) : `file ${i} Café ☕`));
+  }
+  assert.equal(cidToString(car.finish().root), 'QmYMcddUmcDLHS393aZ4UEuXcgRQ9AdPxYcojg5ukmMior');
+});

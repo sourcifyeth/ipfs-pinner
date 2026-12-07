@@ -159,6 +159,19 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
     entries.push({ table: row.table, key: row.key, cid: cidToString(cid), bytes: row.content.length });
   };
 
+  // Rows that changed without a new created_at (the metadata repair script,
+  // the replace-metadata endpoint): requests in pin/requests/ name them.
+  const requests = mode === 'incremental' ? (await state.list('pin/requests/')).filter((k) => k.endsWith('.json')) : [];
+  for (const requestKey of requests) {
+    const request = await state.read<{ table: TableName; keys: string[] }>(requestKey);
+    if (!request || !tables.includes(request.table) || !Array.isArray(request.keys)) {
+      throw new Error(`Pin request ${requestKey} is not valid`);
+    }
+    for (let i = 0; i < request.keys.length; i += config.batchRows) {
+      for (const row of await source.readByKeys(request.table, request.keys.slice(i, i + config.batchRows))) add(row);
+    }
+  }
+
   let stopped = false;
   for (const table of tables) {
     if (done[table]) continue;
@@ -192,6 +205,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
     if (stopped) break;
   }
   await flush();
+  for (const requestKey of requests) await state.move(requestKey, requestKey.replace('pin/requests/', 'pin/done/'));
 
   log.info('Run finished', { mode, rows: result.rows, cars: result.cars.length, counts: result.counts, stopped });
   return result;

@@ -23,6 +23,7 @@
     "pino": "^10.4.0"
   },
   "devDependencies": {
+    "@ethereum-sourcify/bytecode-utils": "^1.7.2",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "tsx": "^4.19.2",

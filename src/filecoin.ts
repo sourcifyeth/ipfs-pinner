@@ -23,8 +23,11 @@ import type { Network } from './config.js';
 import { log, sleep } from './log.js';
 import type { PieceCopy, UploadResult, Uploader } from './uploader.js';
 
-/** Data set metadata. The providers keep our pieces in data sets with this tag. */
-export const DATA_SET_METADATA = { source: 'sourcify-ipfs-pinner' };
+/**
+ * Data set metadata. The SDK puts our pieces into the data set at each
+ * provider that has this tag, and creates the data set if there is none.
+ */
+export const DATA_SET_METADATA = { source: process.env.DATA_SET_SOURCE || 'sourcify-ipfs-pinner' };
 
 const RETRIES = 3;
 
