@@ -1,55 +1,87 @@
-// Where a finished CAR file goes. One small interface, so a change of
-// pinning provider touches only this file.
+// Where a finished CAR file goes. One small interface, so the pin, unpin and
+// monitor code does not depend on Filecoin, and the tests can use a fake.
 
-import { openAsBlob } from 'node:fs';
-import { copyFile, mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FinishedCar } from './car.js';
-import { cidToString } from './unixfs.js';
+
+/** One copy of a piece at one storage provider. */
+export interface PieceCopy {
+  providerId: string;
+  dataSetId: string;
+  pieceId: string;
+  /** URL of the piece at the provider. Its host also serves /ipfs/<cid>. */
+  retrievalUrl: string;
+}
+
+export interface UploadResult {
+  pieceCid: string;
+  copies: PieceCopy[];
+}
 
 export interface Uploader {
-  /** Uploads the CAR file. Returns the provider's own id for it, if any. */
-  upload(car: FinishedCar, name: string): Promise<string | undefined>;
+  /**
+   * Stores the CAR file at every configured provider. Throws if a copy is
+   * missing after the retries, so the caller does not move its cursor.
+   */
+  upload(car: FinishedCar, name: string): Promise<UploadResult>;
+  /** Schedules the removal of the piece at each copy. Returns transaction hashes. */
+  removePiece(pieceCid: string, copies: PieceCopy[]): Promise<string[]>;
 }
 
-/** Lighthouse (lighthouse.storage): CAR import, one pin on the root. */
-export class LighthouseUploader implements Uploader {
+/**
+ * Fake uploader for tests and dry runs: one folder per provider. The
+ * "piece CID" is the sha256 of the CAR file.
+ */
+export class DirUploader implements Uploader {
+  uploads = 0;
+  /** Set by a test to make the next uploads fail. */
+  failNext = 0;
+
   constructor(
-    private apiKey: string,
-    private endpoint = 'https://upload.lighthouse.storage/api/v0/dag/import',
+    private dir: string,
+    private providerIds: string[] = ['1', '2'],
   ) {}
 
-  async upload(car: FinishedCar, name: string): Promise<string | undefined> {
-    const form = new FormData();
-    form.append('file', await openAsBlob(car.path), name);
-    const response = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey}` },
-      body: form,
-    });
-    const text = await response.text();
-    if (!response.ok) {
-      throw new Error(`Lighthouse upload of ${name}: HTTP ${response.status} ${text.slice(0, 300)}`);
+  async upload(car: FinishedCar, name: string): Promise<UploadResult> {
+    if (this.failNext > 0) {
+      this.failNext--;
+      throw new Error(`Fake upload of ${name} failed`);
     }
-    // The answer is { Hash, Size, Name }, in some versions inside "data".
-    const parsed = JSON.parse(text);
-    const hash = (parsed.data ?? parsed).Hash;
-    const expected = cidToString(car.root);
-    if (hash !== expected) {
-      // A different root means that the provider changed our blocks.
-      throw new Error(`Lighthouse upload of ${name}: root is ${hash}, expected ${expected}`);
+    const pieceCid = 'fake-' + createHash('sha256').update(await readFile(car.path)).digest('hex').slice(0, 32);
+    const copies: PieceCopy[] = [];
+    for (const providerId of this.providerIds) {
+      const dir = join(this.dir, `provider-${providerId}`);
+      await mkdir(dir, { recursive: true });
+      await copyFile(car.path, join(dir, `${pieceCid}.car`));
+      copies.push({
+        providerId,
+        dataSetId: `ds-${providerId}`,
+        pieceId: String(this.uploads),
+        retrievalUrl: `http://provider-${providerId}.test/piece/${pieceCid}`,
+      });
     }
-    return undefined;
+    this.uploads++;
+    return { pieceCid, copies };
   }
-}
 
-/** Copies the CAR file into a folder. For dry runs and tests. */
-export class DirUploader implements Uploader {
-  constructor(private dir: string) {}
+  async removePiece(pieceCid: string, copies: PieceCopy[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const copy of copies) {
+      await rm(join(this.dir, `provider-${copy.providerId}`, `${pieceCid}.car`));
+      out.push(`fake-tx-${copy.providerId}-${pieceCid}`);
+    }
+    return out;
+  }
 
-  async upload(car: FinishedCar, name: string): Promise<string | undefined> {
-    await mkdir(this.dir, { recursive: true });
-    await copyFile(car.path, join(this.dir, name));
-    return undefined;
+  /** Piece CIDs that a provider keeps. */
+  async pieces(providerId: string): Promise<string[]> {
+    try {
+      const files = await readdir(join(this.dir, `provider-${providerId}`));
+      return files.map((f) => f.replace(/\.car$/, '')).sort();
+    } catch {
+      return [];
+    }
   }
 }

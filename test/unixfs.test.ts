@@ -93,5 +93,8 @@ test('CAR file has the root in the header and every block after it', () => {
     found.push(cidToString(cid));
     offset += length;
   }
-  assert.deepEqual(found, [cidToString(a), cidToString(b), cidToString(finished.root)]);
+  // The two files, the subdirectory that links to them, and the root.
+  assert.equal(found.length, 4);
+  assert.deepEqual(found.slice(0, 2), [cidToString(a), cidToString(b)]);
+  assert.equal(found[3], cidToString(finished.root));
 });
