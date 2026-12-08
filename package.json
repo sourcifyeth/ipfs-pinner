@@ -5,7 +5,9 @@
   "description": "Pins Sourcify source files and metadata files to IPFS from the Sourcify database",
   "license": "MIT",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node dist/src/run.js",
@@ -13,10 +15,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@filoz/synapse-core": "^0.10.0",
     "@google-cloud/storage": "^7.14.0",
-    "pg": "^8.13.1"
+    "filecoin-pin": "2.4.0",
+    "multiformats": "^14.0.8",
+    "pg": "^8.13.1",
+    "pino": "^10.4.0"
   },
   "devDependencies": {
+    "@ethereum-sourcify/bytecode-utils": "^1.7.2",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "tsx": "^4.19.2",
