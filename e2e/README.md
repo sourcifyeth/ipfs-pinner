@@ -56,9 +56,26 @@ npx tsx e2e/pieces.ts <dataSetId>
 | monitor | passed: 20 files in IPNI and served with the right sha256, piece active, runway 1072 days |
 | unpin of one deleted row | replacement CAR file with 115 rows active; old piece `PENDING_REMOVAL`; the key whose row still exists stayed pinned |
 
-The test ran with one provider. With filecoin-pin 2.4.0 (Synapse SDK 2.0.2),
-the creation of a new data set fails with `InvalidSignature` at providers
-whose payment address differs from their worker address. Synapse SDK 3.1.0
-fixes this ("sign data set creation with the registered payee",
-FilOzone/synapse-sdk PR 1180); filecoin-pin `main` uses it, but no release has
-it yet. Repeat the test with two providers when filecoin-pin 3.0.0 is out.
+### Two providers, calibration and mainnet (2026-12-08)
+
+filecoin-pin 2.4.0 (Synapse SDK 2.0.2) cannot create a new data set at a
+provider whose payment address differs from its worker address: the contract
+answers `InvalidSignature`. Synapse SDK 3.1.0 fixes this ("sign data set
+creation with the registered payee", FilOzone/synapse-sdk PR 1180). The runs
+below used filecoin-pin `main` (commit 228dc43, Synapse SDK 3.1.0), built
+locally. The pinner code needed no change for it.
+
+| Step | Calibration, providers 2 and 9 | Mainnet, providers 38 and 36 |
+|---|---|---|
+| pin | new data sets 61413 and 61412, piece at both | new data sets 2078 and 2077, piece at both |
+| Kubo fetch by on-chain hash | 150 of 150 files byte-equal | 150 of 150 files byte-equal, all on the first try |
+| monitor (20 files, both providers) | passed, after the fix for 429 answers | passed |
+| unpin | replacement active at both, old piece `PENDING_REMOVAL` at both | not run |
+
+Cost on mainnet: 0.072 USDFC for the two new data sets, 0.0001 FIL gas;
+then 0.24 USDFC per month while the two data sets exist.
+
+A stop during the unpin run, after the upload and before the manifest write,
+left the replacement piece twice in each calibration data set. Before an
+upload, the job must look for the piece CID in its data sets and use an
+existing active piece.
