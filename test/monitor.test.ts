@@ -22,6 +22,10 @@ async function world(faults: {
   runwayDays?: number;
   sessionDays?: number;
   oneCopy?: boolean;
+  /** Each provider answers 429 to this many requests first. */
+  rateLimited?: number;
+  /** Every provider request answers 429. */
+  alwaysRateLimited?: boolean;
 } = {}) {
   const t = setup();
   addFixtureRows(t.source);
@@ -46,6 +50,7 @@ async function world(faults: {
     },
   };
 
+  const limited = new Map<string, number>();
   const fakeFetch = (async (input: string | URL) => {
     const url = new URL(String(input));
     if (url.hostname === 'cid.contact') {
@@ -54,13 +59,26 @@ async function world(faults: {
     }
     const provider = url.hostname.replace('provider-', '').replace('.test', '');
     if (url.hostname === faults.gatewayDown) return new Response('', { status: 502 });
+    if (faults.alwaysRateLimited) return new Response('', { status: 429 });
+    if ((limited.get(provider) ?? 0) < (faults.rateLimited ?? 0)) {
+      limited.set(provider, (limited.get(provider) ?? 0) + 1);
+      return new Response('', { status: 429, headers: { 'Retry-After': '1' } });
+    }
     const car = readCar(join(t.dir, 'providers', `provider-${provider}`, `${manifest.pieceCid}.car`));
     const block = car.blocks.get(cidFromString(url.pathname.replace('/ipfs/', '')).toString('hex'));
     if (!block) return new Response('', { status: 404 });
     return new Response(new Uint8Array(faults.wrongBytes ? Buffer.from('wrong') : block));
   }) as typeof fetch;
 
-  return monitor({ config: settings, state: t.state, chain, fetch: fakeFetch, now: () => NOW, random: () => 0.5 });
+  return monitor({
+    config: settings,
+    state: t.state,
+    chain,
+    fetch: fakeFetch,
+    now: () => NOW,
+    random: () => 0.5,
+    sleep: async () => {},
+  });
 }
 
 test('monitor passes when every check holds', async () => {
@@ -69,7 +87,13 @@ test('monitor passes when every check holds', async () => {
   assert.ok(report.checked.files > 0);
 });
 
+test('monitor passes when a provider answers 429 at first, and then serves the block', async () => {
+  const report = await world({ rateLimited: 2 });
+  assert.deepEqual(report.failures, []);
+});
+
 const FAULTS: [string, Parameters<typeof world>[0], string][] = [
+  ['a provider keeps answering 429', { alwaysRateLimited: true }, 'Provider does not serve the block for the CID'],
   ['data set is not live', { dataSetDown: true }, 'Data set is not live'],
   ['piece is gone from the data set', { pieceMissing: true }, 'Piece is not active in the data set'],
   ['one provider gateway is down', { gatewayDown: 'provider-2.test' }, 'Provider does not serve the block for the CID'],

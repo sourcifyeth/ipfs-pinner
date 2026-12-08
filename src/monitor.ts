@@ -8,7 +8,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Config } from './config.js';
-import { log } from './log.js';
+import { log, sleep } from './log.js';
 import { type Entry, type Manifest, isLive, listManifests, readEntries } from './manifest.js';
 import type { StateStore } from './state.js';
 import { cidFromString } from './unixfs.js';
@@ -32,6 +32,8 @@ export interface MonitorDeps {
   random?: () => number;
   /** IPNI server. */
   ipniUrl?: string;
+  /** Pause function. Tests pass one that does not wait. */
+  sleep?: (ms: number) => Promise<unknown>;
 }
 
 export interface MonitorReport {
@@ -43,6 +45,11 @@ export interface MonitorReport {
 /** Max days without a new incremental CAR file. Sourcify gets new verifications every day. */
 const MAX_DAYS_WITHOUT_CAR = 3;
 
+/** Tries per request. A provider answers 429 when the monitor asks too fast. */
+const TRIES = 4;
+/** Pause between two requests, so the monitor does not cause the 429 itself. */
+const REQUEST_GAP_MS = 300;
+
 function sample<T>(items: T[], count: number, random: () => number): T[] {
   const copy = [...items];
   const out: T[] = [];
@@ -52,9 +59,35 @@ function sample<T>(items: T[], count: number, random: () => number): T[] {
   return out;
 }
 
+/**
+ * Fetches a URL. On 429 or a 5xx answer, or a network error, it waits
+ * (Retry-After, or 2, 4, 8 seconds) and tries again.
+ */
+async function fetchPatiently(
+  http: typeof fetch,
+  url: string,
+  init: RequestInit,
+  wait: (ms: number) => Promise<unknown>,
+): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    await wait(REQUEST_GAP_MS);
+    let response: Response | undefined;
+    try {
+      response = await http(url, init);
+    } catch (error) {
+      if (attempt >= TRIES) throw error;
+    }
+    if (response && response.status !== 429 && response.status < 500) return response;
+    if (response && attempt >= TRIES) return response;
+    const retryAfter = Number(response?.headers.get('retry-after'));
+    await wait(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** attempt);
+  }
+}
+
 export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
   const { config, state, chain } = deps;
   const http = deps.fetch ?? fetch;
+  const wait = deps.sleep ?? sleep;
   const now = deps.now ?? (() => new Date());
   const random = deps.random ?? Math.random;
   const ipni = deps.ipniUrl ?? 'https://cid.contact';
@@ -118,9 +151,12 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     const digest = cidFromString(entry.cid).subarray(2);
     let providers = '';
     try {
-      const response = await http(`${ipni}/routing/v1/providers/${entry.cid}`, {
-        headers: { Accept: 'application/json' },
-      });
+      const response = await fetchPatiently(
+        http,
+        `${ipni}/routing/v1/providers/${entry.cid}`,
+        { headers: { Accept: 'application/json' } },
+        wait,
+      );
       providers = response.ok ? await response.text() : '';
     } catch (error) {
       log.warn('IPNI request failed', { cid: entry.cid, error: String(error) });
@@ -132,9 +168,12 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
         fail('IPNI does not list the provider for the CID', { cid: entry.cid, providerId: copy.providerId, host });
       }
       try {
-        const response = await http(`${origin}/ipfs/${entry.cid}`, {
-          headers: { Accept: 'application/vnd.ipld.raw' },
-        });
+        const response = await fetchPatiently(
+          http,
+          `${origin}/ipfs/${entry.cid}`,
+          { headers: { Accept: 'application/vnd.ipld.raw' } },
+          wait,
+        );
         const block = Buffer.from(await response.arrayBuffer());
         const hash = createHash('sha256').update(block).digest();
         if (!response.ok || !hash.equals(digest)) {
