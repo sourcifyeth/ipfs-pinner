@@ -128,7 +128,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
     cursor = { positions: { ...positions }, done: { ...done }, seq: cursor!.seq + 1 };
     await state.write(key, cursor);
     await rm(finished.path, { force: true });
-    log.info('Uploaded a CAR file', {
+    log.info('Stored a CAR file', {
       name,
       root: cidToString(finished.root),
       pieceCid: upload.pieceCid,

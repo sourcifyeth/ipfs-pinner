@@ -51,18 +51,25 @@ export class DirUploader implements Uploader {
     }
     const pieceCid = 'fake-' + createHash('sha256').update(await readFile(car.path)).digest('hex').slice(0, 32);
     const copies: PieceCopy[] = [];
+    let added = false;
     for (const providerId of this.providerIds) {
       const dir = join(this.dir, `provider-${providerId}`);
-      await mkdir(dir, { recursive: true });
-      await copyFile(car.path, join(dir, `${pieceCid}.car`));
+      const path = join(dir, `${pieceCid}.car`);
+      // Like the Filecoin uploader: a piece that a provider has already is
+      // not stored again.
+      if (!(await this.pieces(providerId)).includes(pieceCid)) {
+        await mkdir(dir, { recursive: true });
+        await copyFile(car.path, path);
+        added = true;
+      }
       copies.push({
         providerId,
         dataSetId: `ds-${providerId}`,
-        pieceId: String(this.uploads),
+        pieceId: pieceCid,
         retrievalUrl: `http://provider-${providerId}.test/piece/${pieceCid}`,
       });
     }
-    this.uploads++;
+    if (added) this.uploads++;
     return { pieceCid, copies };
   }
 

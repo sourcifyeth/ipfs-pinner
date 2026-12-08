@@ -153,3 +153,20 @@ test('incremental: a pin request pins rows that changed without a new created_at
   assert.deepEqual(await t.state.list('pin/requests/'), []);
   assert.deepEqual(await t.state.list('pin/done/'), ['pin/done/repaired.json']);
 });
+
+test('a stop after the upload and before the manifest write does not store the piece twice', async () => {
+  const t = setup();
+  addFixtureRows(t.source);
+  const writeBytes = t.state.writeBytes.bind(t.state);
+  t.state.writeBytes = async () => {
+    throw new Error('stopped before the manifest write');
+  };
+  await assert.rejects(pin({ ...t, config: config({ mode: 'backfill' }) }));
+  assert.equal(t.uploader.uploads, 1);
+
+  t.state.writeBytes = writeBytes;
+  const result = await pin({ ...t, config: config({ mode: 'backfill' }) });
+  assert.equal(result.cars.length, 1);
+  assert.equal(t.uploader.uploads, 1, 'the second run found the piece and did not store it again');
+  for (const provider of ['1', '2']) assert.equal((await t.uploader.pieces(provider)).length, 1);
+});

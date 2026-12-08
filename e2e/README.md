@@ -76,6 +76,9 @@ Cost on mainnet: 0.072 USDFC for the two new data sets, 0.0001 FIL gas;
 then 0.24 USDFC per month while the two data sets exist.
 
 A stop during the unpin run, after the upload and before the manifest write,
-left the replacement piece twice in each calibration data set. Before an
-upload, the job must look for the piece CID in its data sets and use an
-existing active piece.
+left the replacement piece twice in each calibration data set. Fixed: before
+an upload, the job computes the piece CID and uses the active copies in its
+data sets; a removal removes every active piece ID with that piece CID.
+Checked on 2026-12-08: a second mainnet backfill with fresh state uploaded
+nothing and used the pieces in data sets 2077 and 2078; `e2e/remove.ts`
+scheduled the removal of both copies (IDs 1 and 2) in each calibration data set.
