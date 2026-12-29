@@ -15,9 +15,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@filoz/synapse-core": "^0.10.0",
+    "@filoz/synapse-core": "^0.13.4",
     "@google-cloud/storage": "^7.14.0",
-    "filecoin-pin": "2.4.0",
+    "filecoin-pin": "3.1.0",
     "multiformats": "^14.0.8",
     "pg": "^8.13.1",
     "pino": "^10.4.0"

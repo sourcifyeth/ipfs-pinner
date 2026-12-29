@@ -82,3 +82,20 @@ data sets; a removal removes every active piece ID with that piece CID.
 Checked on 2026-12-08: a second mainnet backfill with fresh state uploaded
 nothing and used the pieces in data sets 2077 and 2078; `e2e/remove.ts`
 scheduled the removal of both copies (IDs 1 and 2) in each calibration data set.
+
+### filecoin-pin 3.1.0 from npm (2026-12-29)
+
+The pinner now uses the released filecoin-pin 3.1.0 (Synapse SDK 3.3). Run on
+calibration with providers 2 and 9 and a new `DATA_SET_SOURCE`, so that the
+run must create new data sets:
+
+| Step | Result |
+|---|---|
+| pin | new data sets 65581 and 65582, piece at both, 118 files |
+| pin again with fresh state | found the piece at both providers, uploaded nothing |
+| Kubo fetch by on-chain hash | 150 of 150 files byte-equal (two files needed a second try) |
+| monitor (20 files, both providers) | passed |
+| unpin of one deleted row | replacement piece active at both, old piece `PENDING_REMOVAL` at both; a key whose row still exists stayed pinned |
+
+These files were also in the older calibration pieces, so the Kubo fetch alone
+does not prove that the new pieces serve them.
