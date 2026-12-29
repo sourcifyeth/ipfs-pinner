@@ -224,3 +224,23 @@ test('an abandoned piece stays when a later CAR file with the same name is the s
   assert.deepEqual(await t.uploader.pieces('1'), [...new Set(live.map((m) => m.pieceCid))].sort());
   assert.deepEqual(await t.uploader.pieces('2'), await t.uploader.pieces('1'));
 });
+
+test('daily run: an abandoned piece that a provider does not remove does not stop new rows, but the run fails', async () => {
+  const t = setup();
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  for (const text of ['A', 'B']) t.source.add('sources', sha256(text), text, '2026-02-01T00:00:00.000Z');
+  t.uploader.down.add('2');
+  await assert.rejects(pin({ ...t, config: settings }));
+  t.uploader.down.clear();
+  t.source.remove('sources', sha256('A'));
+  t.uploader.stuck.add('1');
+  for (const day of [2, 3]) {
+    t.source.add('sources', sha256(`day ${day}`), `day ${day}`, `2026-02-0${day}T00:00:00.000Z`);
+    await assert.rejects(pin({ ...t, config: settings }), /new rows are done, but .* incremental-0000000/);
+  }
+  assert.equal((await listManifests(t.state)).length, 2);
+
+  t.uploader.stuck.clear();
+  await pin({ ...t, config: settings });
+  assert.deepEqual(await t.uploader.pieces('1'), await t.uploader.pieces('2'));
+});

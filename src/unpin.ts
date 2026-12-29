@@ -108,7 +108,8 @@ export async function unpin(deps: UnpinDeps): Promise<UnpinResult> {
   //    piece at the providers has a manifest, and step 4 finds each copy.
   //    From here on, one failure does not stop the work on the other CAR
   //    files: a provider that is down must not block every takedown.
-  const { failed } = await recover(deps, ['incremental', 'backfill', 'unpin'], carPath);
+  const recovered = await recover(deps, ['incremental', 'backfill', 'unpin'], carPath);
+  const failed = [...recovered.failed, ...recovered.notRemoved];
   const attempt = async (name: string, work: () => Promise<void>) => {
     try {
       await work();

@@ -92,6 +92,35 @@ test('lock: a run that hangs notices that another run had the lock and finished'
   assert.deepEqual(lost, ['backfill']);
 });
 
+test('lock: two renewals at the same time do not lose the lock', async () => {
+  const { state } = setup();
+  const lost: string[] = [];
+  // Like GCS: a read asks for the version and then for its content. A write
+  // between the two deletes the old version, so the read finds nothing.
+  let generation = 0;
+  let document: { value: unknown; version: string } | undefined;
+  const slow = () => new Promise((resolve) => setImmediate(resolve));
+  state.readVersion = async <T>() => {
+    const version = document?.version;
+    await slow();
+    return (document?.version === version ? document : undefined) as { value: T; version: string } | undefined;
+  };
+  state.writeIf = async (_key, value, version) => {
+    await slow();
+    if ((document?.version ?? null) !== version) return false;
+    document = { value, version: String(++generation) };
+    return true;
+  };
+  const locks = await Locks.acquire(state, ['backfill'], { onLost: (name) => lost.push(name) });
+  const before = generation;
+  const first = locks.renew();
+  await slow(); // the first one is now between its read and its write
+  await Promise.all([first, locks.renew()]);
+  assert.equal(generation, before + 1);
+  assert.deepEqual(lost, []);
+  await locks.release();
+});
+
 test('lock: a run that cannot reach the state store stops before its lock ends', async () => {
   const { state } = setup();
   const c = clock();

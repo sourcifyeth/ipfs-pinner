@@ -54,7 +54,7 @@ export interface MonitorReport {
 /** Max age of the incremental cursor. Sourcify gets new verifications every day. */
 const MAX_CURSOR_DAYS = 3;
 
-/** Max age of an upload that did not finish. */
+/** Max age of an upload that did not finish, and of an abandoned piece that is still stored. */
 const MAX_PENDING_DAYS = 2;
 
 /** Tries per request. A provider answers 429 when the monitor asks too fast. */
@@ -170,15 +170,19 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
   }
 
   //    A piece that no record names is paid, and the unpin mode cannot find it.
-  //    An abandoned piece is removed again by the next runs until it is settled.
-  const abandoned = (await listAbandoned(state)).map((a) => a.record).filter((a) => !a.settled);
+  //    The next runs remove an abandoned piece again until it is settled. After
+  //    MAX_PENDING_DAYS that did not happen: the backfill is finished, for
+  //    example, and nobody started an unpin.
+  const age = (time: string) => (now().getTime() - Date.parse(time)) / 86_400_000;
+  const abandoned = (await listAbandoned(state))
+    .map((a) => a.record)
+    .filter((a) => !a.settled && age(a.at) <= MAX_PENDING_DAYS);
   const known = new Set([...all, ...pending, ...abandoned].map((m) => m.pieceCid));
   for (const pieceCid of stored) {
     if (!known.has(pieceCid)) fail('A piece is stored that no CAR file record names', { pieceCid });
   }
 
   // 2. The incremental job still reads new rows, and no upload is stuck.
-  const age = (time: string) => (now().getTime() - Date.parse(time)) / 86_400_000;
   const cursor = await state.read<Cursor>(cursorKey('incremental'));
   if (!cursor) fail('The incremental job never ran');
   for (const [table, position] of Object.entries(cursor?.positions ?? {})) {

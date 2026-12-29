@@ -34,6 +34,7 @@ export interface LockOptions {
 
 export class Locks {
   private timer?: NodeJS.Timeout;
+  private renewing?: Promise<void>;
   private held = new Map<string, number>();
   private readonly holder = randomUUID();
 
@@ -103,7 +104,13 @@ export class Locks {
     return true;
   }
 
-  async renew(): Promise<void> {
+  /** Two renewals at the same time would take the lock from each other, so the second call joins the first. */
+  renew(): Promise<void> {
+    this.renewing ??= this.renewAll().finally(() => (this.renewing = undefined));
+    return this.renewing;
+  }
+
+  private async renewAll(): Promise<void> {
     for (const [name, expires] of [...this.held]) {
       let ours = true;
       try {

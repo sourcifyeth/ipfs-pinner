@@ -153,15 +153,19 @@ async function finish(deps: JournalDeps, pending: Pending, entries: Entry[]): Pr
 /**
  * Finishes or removes the uploads that an earlier run of these modes did not
  * finish. The caller holds the lock of each mode, so none of them is running.
- * One failure does not stop the others; the caller decides what to do.
+ * One failure does not stop the others; the caller decides what to do:
+ * - failed: uploads that are still not finished. Their cursor did not move.
+ * - notRemoved: abandoned pieces that a provider did not remove. They do not
+ *   affect the work on new rows.
  */
 export async function recover(
   deps: JournalDeps,
   modes: string[],
   carPath: string,
-): Promise<{ finished: Manifest[]; failed: string[] }> {
+): Promise<{ finished: Manifest[]; failed: string[]; notRemoved: string[] }> {
   const finished: Manifest[] = [];
   const failed: string[] = [];
+  const notRemoved: string[] = [];
   for (const pending of await listPending(deps.state)) {
     if (!modes.includes(pending.manifest.mode)) continue;
     try {
@@ -178,10 +182,10 @@ export async function recover(
       await removeAbandoned(deps, key, record);
     } catch (error) {
       log.error('Could not remove the piece of an unfinished upload', { name: record.name, error: String(error) });
-      failed.push(record.name);
+      notRemoved.push(record.name);
     }
   }
-  return { finished, failed };
+  return { finished, failed, notRemoved };
 }
 
 async function recoverOne(deps: JournalDeps, pending: Pending, carPath: string): Promise<Manifest | undefined> {

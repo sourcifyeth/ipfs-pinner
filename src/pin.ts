@@ -98,7 +98,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   // First finish an upload that an earlier run of this mode did not finish.
   // It moves the cursor, so it comes before the cursor read.
   const result: PinResult = { cars: [], rows: 0, counts: {} };
-  const { finished: recovered, failed } = await recover(deps, [mode], carPath);
+  const { finished: recovered, failed, notRemoved } = await recover(deps, [mode], carPath);
   if (failed.length > 0) throw new Error(`Could not finish the uploads of an earlier run: ${failed.join(', ')}`);
   for (const manifest of recovered) result.cars.push(manifest.name);
 
@@ -252,5 +252,10 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   if (finishedRequests.length > 0) await saveCursor();
 
   log.info('Run finished', { mode, rows: result.rows, cars: result.cars.length, counts: result.counts, stopped });
+  // Only now: a provider that does not remove an old piece must not stop the
+  // work on new rows. But the run must fail, so that somebody looks at it.
+  if (notRemoved.length > 0) {
+    throw new Error(`The new rows are done, but the pieces of unfinished uploads are not removed: ${notRemoved.join(', ')}`);
+  }
   return result;
 }

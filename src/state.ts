@@ -150,14 +150,19 @@ export class GcsStateStore implements StateStore {
 
   // The version is the object generation of GCS. GCS itself checks it.
   async readVersion<T>(key: string): Promise<{ value: T; version: string } | undefined> {
-    try {
-      const [metadata] = await this.bucket.file(key).getMetadata();
-      const version = String(metadata.generation);
-      const [data] = await this.bucket.file(key, { generation: version }).download();
-      return { value: JSON.parse(data.toString('utf8')) as T, version };
-    } catch (error) {
-      if ((error as { code?: number }).code === 404) return undefined;
-      throw error;
+    for (let attempt = 1; ; attempt++) {
+      let version: string | undefined;
+      try {
+        const [metadata] = await this.bucket.file(key).getMetadata();
+        version = String(metadata.generation);
+        const [data] = await this.bucket.file(key, { generation: version }).download();
+        return { value: JSON.parse(data.toString('utf8')) as T, version };
+      } catch (error) {
+        if ((error as { code?: number }).code !== 404) throw error;
+        if (version === undefined) return undefined;
+        // A write between the two requests deleted this version. Read the new one.
+        if (attempt >= 5) throw error;
+      }
     }
   }
 

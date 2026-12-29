@@ -36,6 +36,8 @@ async function world(faults: {
   removedPieceActive?: boolean;
   /** A provider has a piece that no record names. */
   unknownPiece?: boolean;
+  /** The unknown piece belongs to an upload that was abandoned at this time. */
+  abandonedAt?: string;
 } = {}) {
   const t = setup();
   addFixtureRows(t.source, '2026-11-30T12:00:00.000Z');
@@ -53,6 +55,10 @@ async function world(faults: {
   }
   if (faults.pendingSince) {
     await t.state.write('pending/x.json', { manifest: { ...manifest, name: 'x', createdAt: faults.pendingSince } });
+  }
+  if (faults.abandonedAt) {
+    const record = { name: 'x', mode: 'backfill', pieceCid: 'unknown-piece', at: faults.abandonedAt, settled: false };
+    await t.state.write('abandoned/x.json', record);
   }
   if (faults.removedPieceActive) {
     const removal = { at: NOW.toISOString(), transactions: ['0x1'] };
@@ -120,6 +126,11 @@ test('monitor passes when a provider answers 429 at first, and then serves the b
   assert.deepEqual(report.failures, []);
 });
 
+test('monitor passes while the next runs still remove an abandoned piece', async () => {
+  const report = await world({ unknownPiece: true, abandonedAt: '2026-12-01T00:00:00.000Z' });
+  assert.deepEqual(report.failures, []);
+});
+
 const FAULTS: [string, Parameters<typeof world>[0], string][] = [
   ['a provider keeps answering 429', { alwaysRateLimited: true }, 'Provider does not serve the block for the CID'],
   ['data set is not live', { dataSetDown: true }, 'Data set is not live'],
@@ -137,6 +148,7 @@ const FAULTS: [string, Parameters<typeof world>[0], string][] = [
   ['a removed piece is active', { removedPieceActive: true }, 'A removed piece is still in the data set'],
   ['the wallet has little FIL', { fil: 0.05 }, 'The owner wallet has too little FIL: uploads stop below 0.1 FIL'],
   ['a stored piece has no record', { unknownPiece: true }, 'A piece is stored that no CAR file record names'],
+  ['an abandoned piece stays stored', { unknownPiece: true, abandonedAt: '2026-11-20T00:00:00.000Z' }, 'A piece is stored that no CAR file record names'],
   ['only one copy', { oneCopy: true }, 'CAR file is not at the expected providers'],
 ];
 
