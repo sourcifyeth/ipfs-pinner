@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { cpSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { listManifests, readEntries } from '../src/manifest.js';
+import { listPending } from '../src/journal.js';
+import { isLive, listManifests, readEntries } from '../src/manifest.js';
 import { pin } from '../src/pin.js';
 import { unpin } from '../src/unpin.js';
 import { cidToString } from '../src/unixfs.js';
-import { PINNED_METADATA, addFixtureRows, config, reachable, setup } from './helpers.js';
+import { PINNED_METADATA, addFixtureRows, config, pinnedMetadata, reachable, setup, sha256, uuid } from './helpers.js';
 
 const REMOVED = PINNED_METADATA[1];
 
@@ -110,9 +112,9 @@ test('unpin: a key that no CAR file had is an error, and the request stays open'
   const request = { table: 'compiled_contracts_metadata', keys: [REMOVED, wrong] };
   await t.state.write('unpin/requests/case-6.json', request);
   // The correct key is removed also in this run. The next run knows that.
-  await assert.rejects(unpin(t), /No CAR file ever had some rows/);
+  await assert.rejects(unpin(t), /no CAR file ever had some rows/);
   assert.ok((await listManifests(t.state)).find((m) => m.name === old.name)!.removal);
-  await assert.rejects(unpin(t), /No CAR file ever had some rows/);
+  await assert.rejects(unpin(t), /no CAR file ever had some rows/);
 
   await t.state.write('unpin/requests/case-6.json', { ...request, allowMissing: true });
   const result = await unpin(t);
@@ -120,4 +122,105 @@ test('unpin: a key that no CAR file had is an error, and the request stays open'
   const done = await t.state.read<{ removed: string[]; missing: string[] }>('unpin/done/case-6.json');
   assert.deepEqual(done?.removed, [REMOVED]);
   assert.deepEqual(done?.missing, [wrong]);
+});
+
+/** Six rows in three CAR files, and one request per CAR file. */
+async function threeCars() {
+  const t = setup();
+  const table = 'compiled_contracts_metadata' as const;
+  for (let i = 1; i <= 6; i++) t.source.add(table, uuid(i), pinnedMetadata(`m${i}`), '2026-01-01T00:00:00.000Z');
+  await pin({ ...t, config: config({ carMaxFiles: 2 }) });
+  const remove = async (i: number) => {
+    t.source.remove(table, uuid(i));
+    await t.state.write(`unpin/requests/${i}.json`, { table, keys: [uuid(i)] });
+  };
+  return { t, remove };
+}
+
+test('unpin: a provider that refuses a removal does not block the other provider or later requests', async () => {
+  const { t, remove } = await threeCars();
+  t.uploader.stuck.add('1');
+  await remove(1);
+  await assert.rejects(unpin(t), /1\.json stays open/);
+  assert.equal((await t.uploader.pieces('1')).length, 4, 'provider 1 still has the old piece');
+  assert.equal((await t.uploader.pieces('2')).length, 3, 'provider 2 removed it');
+
+  // A second request, for another CAR file, is worked on although the first still fails.
+  await remove(3);
+  await assert.rejects(unpin(t));
+  assert.equal((await t.uploader.pieces('2')).length, 3);
+  const stored = t.uploader.stored;
+  await assert.rejects(unpin(t));
+  assert.equal(t.uploader.stored, stored, 'a repeated run stores nothing again');
+  assert.equal((await t.state.list('unpin/requests/')).length, 2);
+
+  t.uploader.stuck.clear();
+  await unpin(t);
+  assert.deepEqual(await t.state.list('unpin/requests/'), []);
+  assert.deepEqual(await t.uploader.pieces('1'), await t.uploader.pieces('2'));
+  assert.equal((await t.uploader.pieces('1')).length, 3);
+});
+
+test('unpin: a provider that takes no uploads keeps all affected requests open, and nothing gets lost', async () => {
+  const { t, remove } = await threeCars();
+  t.uploader.down.add('2');
+  await remove(1);
+  await remove(3);
+  await assert.rejects(unpin(t));
+  assert.deepEqual((await listPending(t.state)).map((p) => p.manifest.name), ['unpin-0000000', 'unpin-0000001']);
+  assert.equal((await t.state.list('unpin/requests/')).length, 2);
+  await assert.rejects(unpin(t));
+  assert.equal((await listPending(t.state)).length, 2);
+
+  t.uploader.down.clear();
+  await unpin(t);
+  assert.deepEqual(await t.state.list('unpin/requests/'), []);
+  const live = (await listManifests(t.state)).filter(isLive);
+  assert.deepEqual(live.map((m) => m.pieceCid).sort(), await t.uploader.pieces('2'));
+  assert.deepEqual(await t.uploader.pieces('1'), await t.uploader.pieces('2'));
+});
+
+test('unpin: a transaction that lands late does not leave the removed file online', async () => {
+  const t = setup();
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  for (const text of ['A', 'B']) t.source.add('sources', sha256(text), text, '2026-02-01T00:00:00.000Z');
+  // The upload stops before the piece can be seen.
+  t.uploader.down = new Set(['1', '2']);
+  await assert.rejects(pin({ ...t, config: settings }));
+  const [{ manifest }] = await listPending(t.state);
+  t.uploader.down.clear();
+
+  t.source.remove('sources', sha256('A'));
+  await t.state.write('unpin/requests/a.json', { table: 'sources', keys: [sha256('A')] });
+  await assert.rejects(unpin(t), /a\.json stays open/);
+
+  // Now the transaction lands: the piece with the file is at provider 1.
+  const other = setup();
+  for (const text of ['A', 'B']) other.source.add('sources', sha256(text), text, '2026-02-01T00:00:00.000Z');
+  await pin({ ...other, config: settings });
+  const path = (dir: string) => join(dir, 'providers', 'provider-1', `${manifest.pieceCid}.car`);
+  mkdirSync(join(t.dir, 'providers', 'provider-1'), { recursive: true });
+  cpSync(path(other.dir), path(t.dir));
+
+  await unpin({ ...t, now: () => new Date(Date.now() + 2 * 3_600_000) });
+  assert.deepEqual(await t.uploader.pieces('1'), []);
+  assert.deepEqual(await t.state.list('unpin/requests/'), []);
+});
+
+test('an abandoned piece stays when a later CAR file with the same name is the same piece', async () => {
+  const t = setup();
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  const row = t.source.add('compiled_contracts_metadata', uuid(1), pinnedMetadata('x'), '2026-02-01T00:00:00.000Z');
+  const text = row.content;
+  t.uploader.down.add('2');
+  await assert.rejects(pin({ ...t, config: settings }));
+  // The text changes, so the piece is abandoned. Then it changes back.
+  row.content = Buffer.from(pinnedMetadata('y'));
+  await assert.rejects(pin({ ...t, config: settings }));
+  row.content = text;
+  t.uploader.down.clear();
+  for (const hours of [0, 2, 4]) await pin({ ...t, config: settings, now: () => new Date(Date.now() + hours * 3_600_000) });
+  const live = (await listManifests(t.state)).filter(isLive);
+  assert.deepEqual(await t.uploader.pieces('1'), [...new Set(live.map((m) => m.pieceCid))].sort());
+  assert.deepEqual(await t.uploader.pieces('2'), await t.uploader.pieces('1'));
 });

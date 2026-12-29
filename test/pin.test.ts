@@ -202,3 +202,24 @@ test('read limit: time that an upload takes does not allow faster reads after it
   await limiter.wait();
   assert.deepEqual(pauses, [500, 500, 500]);
 });
+
+test('incremental: a new pin request with the name of a stopped one starts at its first key', async () => {
+  const t = setup();
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  for (let i = 0; i < 4; i++) t.source.add('sources', sha256(`s${i}`), `s${i}`, '2025-01-01T00:00:00.000Z');
+  const request = (a: number, b: number) =>
+    t.state.write('pin/requests/r.json', { table: 'sources', keys: [sha256(`s${a}`), sha256(`s${b}`)] });
+  await request(0, 1);
+  const write = t.state.write.bind(t.state);
+  t.state.write = async (key, value) => {
+    if (key === cursorKey('incremental') && (await t.state.list('pin/done/')).length > 0) throw new Error('stopped');
+    return write(key, value);
+  };
+  await assert.rejects(pin({ ...t, config: settings }), /stopped/);
+  t.state.write = write;
+  await request(2, 3);
+  await pin({ ...t, config: settings });
+  const keys = [];
+  for (const m of await listManifests(t.state)) for (const e of await readEntries(t.state, m.name)) keys.push(e.key);
+  assert.deepEqual(keys.sort(), [0, 1, 2, 3].map((i) => sha256(`s${i}`)).sort());
+});

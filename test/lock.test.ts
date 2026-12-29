@@ -58,6 +58,40 @@ test('lock: a live run renews its lock, and stops when another run has it', asyn
   await other.release();
 });
 
+test('lock: locks that a run holds do not end while it waits for the next one', async () => {
+  const { state } = setup();
+  const c = clock();
+  const start = c.time;
+  const daily = await Locks.acquire(state, ['incremental'], c);
+  let stolen = false;
+  const unpin = await Locks.acquire(state, ['backfill', 'incremental', 'unpin'], {
+    ...c,
+    // The daily job runs for 12 minutes. A backfill tries to start all the time.
+    sleep: async (ms) => {
+      await c.sleep(ms);
+      await daily.renew();
+      await Locks.acquire(state, ['backfill'], { ...c, waitMs: 0 }).then(
+        () => (stolen = true),
+        () => {},
+      );
+      if (c.time - start >= 12 * MINUTE) await daily.release();
+    },
+  });
+  assert.equal(stolen, false);
+  await unpin.release();
+});
+
+test('lock: a run that hangs notices that another run had the lock and finished', async () => {
+  const { state } = setup();
+  const c = clock();
+  const lost: string[] = [];
+  const locks = await Locks.acquire(state, ['backfill'], { ...c, onLost: (name) => lost.push(name) });
+  c.time += 11 * MINUTE;
+  await (await Locks.acquire(state, ['backfill'], { ...c, waitMs: 0 })).release();
+  await locks.renew();
+  assert.deepEqual(lost, ['backfill']);
+});
+
 test('lock: a run that cannot reach the state store stops before its lock ends', async () => {
   const { state } = setup();
   const c = clock();

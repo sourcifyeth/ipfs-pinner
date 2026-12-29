@@ -20,12 +20,26 @@
 // error. The request then stays open. If the key is correct (for example a
 // metadata row that the pin rule skipped), add "allowMissing": true.
 //
+// If one provider or one CAR file fails, the run works on the others, keeps
+// the affected requests open, and fails at the end.
+//
 // Every step can run again after a stop. The caller holds the locks of all
 // modes, so no pin run can add a removed row at the same time.
 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { abandonedEntries, buildCar, entryId, freeName, otherUser, recover, storeCar } from './journal.js';
+import {
+  abandonedEntries,
+  buildCar,
+  entryId,
+  freeName,
+  listAbandoned,
+  listPending,
+  otherUser,
+  pendingEntries,
+  recover,
+  storeCar,
+} from './journal.js';
 import { log } from './log.js';
 import { type Entry, type Manifest, isLive, listManifests, manifestKey, readEntries } from './manifest.js';
 import { type RowSource, type TableName, TABLE_NAMES, normalizeKeys } from './source.js';
@@ -68,7 +82,7 @@ export interface UnpinDeps {
 const REQUESTS = 'unpin/requests/';
 
 export async function unpin(deps: UnpinDeps): Promise<UnpinResult> {
-  const { source, state, uploader } = deps;
+  const { source, state } = deps;
   const now = deps.now ?? (() => new Date());
   const carPath = join(deps.workDir ?? tmpdir(), `ipfs-pinner-unpin-${process.pid}.car`);
   const result: UnpinResult = { requests: 0, removedKeys: 0, keptKeys: [], missingKeys: [], replaced: [] };
@@ -91,15 +105,22 @@ export async function unpin(deps: UnpinDeps): Promise<UnpinResult> {
   }
 
   // 2. Finish what an earlier run left, also of the pin modes. Then every
-  //    piece at the providers has a manifest, and step 3 finds each copy.
-  await recover(deps, ['incremental', 'backfill', 'unpin'], carPath);
-  for (const manifest of await listManifests(state)) {
-    // The replacement is there, but the old piece was not removed yet.
-    if (manifest.replaces) await retire(deps, manifest.replaces, manifest.name, result);
-  }
-  if (requests.length === 0) {
-    log.info('No unpin requests');
-    return result;
+  //    piece at the providers has a manifest, and step 4 finds each copy.
+  //    From here on, one failure does not stop the work on the other CAR
+  //    files: a provider that is down must not block every takedown.
+  const { failed } = await recover(deps, ['incremental', 'backfill', 'unpin'], carPath);
+  const attempt = async (name: string, work: () => Promise<void>) => {
+    try {
+      await work();
+    } catch (error) {
+      log.error('Could not unpin from a CAR file', { name, error: String(error) });
+      failed.push(name);
+    }
+  };
+
+  // 3. The replacement is there, but the old piece was not removed yet.
+  for (const { name, replaces } of await listManifests(state)) {
+    if (replaces) await attempt(replaces, () => retire(deps, replaces, name, result));
   }
 
   const remove = new Set<string>();
@@ -112,52 +133,53 @@ export async function unpin(deps: UnpinDeps): Promise<UnpinResult> {
   }
   result.requests = requests.length;
   result.removedKeys = remove.size;
+  const hits = (entries: Entry[]) => entries.map((e) => entryId(e.table, e.key)).filter((id) => remove.has(id));
 
-  // 3. Rebuild each live CAR file that holds a removed row.
-  const found = new Set<string>();
-  const note = (entries: Entry[]) => {
-    const hits = entries.map((e) => entryId(e.table, e.key)).filter((id) => remove.has(id));
-    for (const id of hits) found.add(id);
-    return hits.length > 0;
-  };
-  const manifests = await listManifests(state);
-  for (const manifest of manifests.filter(isLive)) {
-    const entries = await readEntries(state, manifest.name);
-    if (!note(entries)) continue;
-    const keep = entries.filter((e) => !remove.has(entryId(e.table, e.key)));
-    const built = await buildCar(source, keep, carPath);
-    let replacement: string | undefined;
-    if (built) {
-      for (const entry of built.gone) {
-        // Deleted without a request. It leaves IPFS with this CAR file too.
-        log.warn('Row is gone without an unpin request', { table: entry.table, key: entry.key });
-      }
-      const counts: Record<string, number> = {};
-      for (const entry of built.entries) counts[entry.table] = (counts[entry.table] ?? 0) + 1;
-      const { name } = await freeName(state, 'unpin');
-      await storeCar(deps, built.car, built.entries, { name, mode: 'unpin', counts, replaces: manifest.name });
-      log.info('Stored a replacement CAR file', { name, replaces: manifest.name, rows: built.entries.length });
-      replacement = name;
+  // 4. Rebuild each live CAR file that holds a removed row. A CAR file that
+  //    already has a replacement, finished or not, only waits for its removal.
+  if (remove.size > 0) {
+    const replaced = new Set([
+      ...(await listManifests(state)).map((m) => m.replaces),
+      ...(await listPending(state)).map((p) => p.manifest.replaces),
+    ]);
+    for (const manifest of (await listManifests(state)).filter((m) => isLive(m) && !replaced.has(m.name))) {
+      const entries = await readEntries(state, manifest.name);
+      if (hits(entries).length > 0) await attempt(manifest.name, () => replace(deps, manifest, entries, remove, carPath, result));
     }
-    await retire(deps, manifest.name, replacement, result);
   }
 
-  // 4. A removed row that no live CAR file had: an earlier run removed it, or
-  //    it was never pinned.
-  if (found.size < remove.size) {
-    for (const manifest of manifests.filter((m) => !isLive(m))) note(await readEntries(state, manifest.name));
-    note(await abandonedEntries(state));
+  // 5. Where are the removed rows now? Read the state again. A row that a
+  //    live, pending or unsettled piece still has is not removed yet. A row
+  //    that only removed pieces had is done.
+  const still = new Set<string>();
+  const known = new Set<string>();
+  if (remove.size > 0) {
+    for (const manifest of await listManifests(state)) {
+      for (const id of hits(await readEntries(state, manifest.name))) (isLive(manifest) ? still : known).add(id);
+    }
+    for (const { manifest } of await listPending(state)) {
+      for (const id of hits(await pendingEntries(state, manifest.name))) still.add(id);
+    }
+    for (const { key, record } of await listAbandoned(state)) {
+      for (const id of hits(await abandonedEntries(state, key))) (record.settled ? known : still).add(id);
+    }
   }
-  result.missingKeys = [...remove].filter((id) => !found.has(id));
+  result.missingKeys = [...remove].filter((id) => !still.has(id) && !known.has(id));
 
-  // 5. Close the requests.
-  const open: string[] = [];
+  // 6. Close the requests that are done.
+  const problems: string[] = [];
+  if (failed.length > 0) problems.push(`Failed for ${[...new Set(failed)].join(', ')}.`);
   for (const { key, request, removed, kept } of requests) {
-    const missing = removed.filter((k) => !found.has(entryId(request.table, k)));
+    const waiting = removed.filter((k) => still.has(entryId(request.table, k)));
+    if (waiting.length > 0) {
+      problems.push(`${key} stays open: ${waiting.length} rows are not removed everywhere yet. Run unpin again, one hour later if nothing failed.`);
+      continue;
+    }
+    const missing = removed.filter((k) => result.missingKeys.includes(entryId(request.table, k)));
     if (missing.length > 0) {
       log.warn('No CAR file ever had these rows', { request: key, table: request.table, keys: missing });
       if (!request.allowMissing) {
-        open.push(key);
+        problems.push(`${key} stays open: no CAR file ever had some rows. Correct the keys, or add "allowMissing": true.`);
         continue;
       }
     }
@@ -172,12 +194,35 @@ export async function unpin(deps: UnpinDeps): Promise<UnpinResult> {
     await state.remove(key);
   }
   log.info('Unpin finished', { ...result, keptKeys: result.keptKeys.length });
-  if (open.length > 0) {
-    throw new Error(
-      `No CAR file ever had some rows of ${open.join(', ')}. Correct the keys, or add "allowMissing": true to the request`,
-    );
-  }
+  if (problems.length > 0) throw new Error(problems.join(' '));
   return result;
+}
+
+/** Stores a new CAR file without the removed rows, and then removes the old piece. */
+async function replace(
+  deps: UnpinDeps,
+  old: Manifest,
+  entries: Entry[],
+  remove: Set<string>,
+  carPath: string,
+  result: UnpinResult,
+): Promise<void> {
+  const keep = entries.filter((e) => !remove.has(entryId(e.table, e.key)));
+  const built = await buildCar(deps.source, keep, carPath);
+  let replacement: string | undefined;
+  if (built) {
+    for (const entry of built.gone) {
+      // Deleted without a request. It leaves IPFS with this CAR file too.
+      log.warn('Row is gone without an unpin request', { table: entry.table, key: entry.key });
+    }
+    const counts: Record<string, number> = {};
+    for (const entry of built.entries) counts[entry.table] = (counts[entry.table] ?? 0) + 1;
+    const { name } = await freeName(deps.state, 'unpin');
+    await storeCar(deps, built.car, built.entries, { name, mode: 'unpin', counts, replaces: old.name });
+    log.info('Stored a replacement CAR file', { name, replaces: old.name, rows: built.entries.length });
+    replacement = name;
+  }
+  await retire(deps, old.name, replacement, result);
 }
 
 /** Removes the piece of a CAR file that is replaced, unless another live CAR file is the same piece. */

@@ -8,7 +8,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Config } from './config.js';
-import { listPending } from './journal.js';
+import { listAbandoned, listPending } from './journal.js';
 import { log, sleep } from './log.js';
 import { type Entry, type Manifest, isLive, listManifests, readEntries } from './manifest.js';
 import { type Cursor, cursorKey } from './pin.js';
@@ -22,6 +22,8 @@ export interface ChainView {
    * piece in it (by piece CID).
    */
   dataSet(dataSetId: string): Promise<{ live: boolean; pieces: Map<string, string> }>;
+  /** Piece CIDs that any of our data sets keeps and that are not scheduled for removal. */
+  storedPieces(): Promise<Set<string>>;
   /** FIL in the owner wallet. */
   filBalance(): Promise<number>;
   /** Days until the payment account needs a top-up. */
@@ -107,6 +109,11 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     log.error(message, fields);
   };
 
+  // This order matters, because a pin run can work at the same time: a piece
+  // has a pending record before it is stored, and a manifest before the
+  // pending record goes away.
+  const stored = await chain.storedPieces();
+  const pending = (await listPending(state)).map((p) => p.manifest);
   const all = await listManifests(state);
   const manifests = all.filter(isLive);
   // Nothing to check is not a success: a wrong STATE_BUCKET looks like this.
@@ -162,6 +169,14 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     }
   }
 
+  //    A piece that no record names is paid, and the unpin mode cannot find it.
+  //    An abandoned piece is removed again by the next runs until it is settled.
+  const abandoned = (await listAbandoned(state)).map((a) => a.record).filter((a) => !a.settled);
+  const known = new Set([...all, ...pending, ...abandoned].map((m) => m.pieceCid));
+  for (const pieceCid of stored) {
+    if (!known.has(pieceCid)) fail('A piece is stored that no CAR file record names', { pieceCid });
+  }
+
   // 2. The incremental job still reads new rows, and no upload is stuck.
   const age = (time: string) => (now().getTime() - Date.parse(time)) / 86_400_000;
   const cursor = await state.read<Cursor>(cursorKey('incremental'));
@@ -172,7 +187,7 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
       fail('The incremental job is behind', { table, position });
     }
   }
-  for (const { manifest } of await listPending(state)) {
+  for (const manifest of pending) {
     if (!(age(manifest.createdAt) <= MAX_PENDING_DAYS)) {
       fail('An upload did not finish for too long', { name: manifest.name, createdAt: manifest.createdAt });
     }

@@ -34,6 +34,8 @@ async function world(faults: {
   pendingSince?: string;
   /** The unpin mode removed this piece, but the data set still has it. */
   removedPieceActive?: boolean;
+  /** A provider has a piece that no record names. */
+  unknownPiece?: boolean;
 } = {}) {
   const t = setup();
   addFixtureRows(t.source, '2026-11-30T12:00:00.000Z');
@@ -61,6 +63,9 @@ async function world(faults: {
     async dataSet() {
       const pieces = new Map(faults.pieceMissing ? [] : [[manifest.pieceCid, 'ACTIVE'], ['old-piece', 'ACTIVE']]);
       return { live: !faults.dataSetDown, pieces };
+    },
+    async storedPieces() {
+      return new Set([manifest.pieceCid, ...(faults.unknownPiece ? ['unknown-piece'] : [])]);
     },
     async filBalance() {
       return faults.fil ?? 5;
@@ -131,6 +136,7 @@ const FAULTS: [string, Parameters<typeof world>[0], string][] = [
   ['an upload is stuck', { pendingSince: '2026-11-20T00:00:00.000Z' }, 'An upload did not finish for too long'],
   ['a removed piece is active', { removedPieceActive: true }, 'A removed piece is still in the data set'],
   ['the wallet has little FIL', { fil: 0.05 }, 'The owner wallet has too little FIL: uploads stop below 0.1 FIL'],
+  ['a stored piece has no record', { unknownPiece: true }, 'A piece is stored that no CAR file record names'],
   ['only one copy', { oneCopy: true }, 'CAR file is not at the expected providers'],
 ];
 

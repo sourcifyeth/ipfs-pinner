@@ -137,7 +137,10 @@ test('daily run: a stop at any point, then a row is deleted, then unpin runs fir
         t.source.remove('sources', sha256('A'));
         // allowMissing: when the stop was before the upload, no CAR file had the row.
         await t.state.write('unpin/requests/a.json', { table: 'sources', keys: [sha256('A')], allowMissing: true });
-        await unpin(t);
+        // When the rows of a stopped upload changed, its piece is removed again
+        // after one hour, and the request stays open until then.
+        await unpin(t).catch((error) => assert.match(String(error), /one hour later/));
+        await unpin({ ...t, now: () => new Date(Date.now() + 2 * 3_600_000) });
         await pin({ ...t, config: incremental });
         const files = await check(t, `stop ${stop}`);
         assert.ok(!files.has(buildFile(Buffer.from('A')).cid.toString('hex')), `stop ${stop}: the deleted file is gone`);

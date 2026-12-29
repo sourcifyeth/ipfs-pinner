@@ -11,6 +11,7 @@ IMAGE=$REGION-docker.pkg.dev/$PROJECT/REPOSITORY/ipfs-pinner:latest
 SQL=PROJECT:REGION:INSTANCE
 BUCKET=sourcify-ipfs-pinner-state
 SA=ipfs-pinner@$PROJECT.iam.gserviceaccount.com
+gcloud config set project "$PROJECT"
 
 # create_job NAME MEMORY TIMEOUT SETTINGS
 # "^@^" makes "@" the separator, because PROVIDER_IDS has a comma. gcloud
@@ -42,7 +43,7 @@ for SECRET in ipfs-pinner-db-password ipfs-pinner-session-key; do
 done
 
 create_job ipfs-pinner          2Gi   3h  "MODE=incremental@MAX_RUN_MINUTES=150"
-create_job ipfs-pinner-monitor  512Mi 30m "MODE=monitor"
+create_job ipfs-pinner-monitor  1Gi   30m "MODE=monitor"
 create_job ipfs-pinner-backfill 2Gi   24h "MODE=backfill@MAX_BYTES_PER_SECOND=4000000@MAX_RUN_MINUTES=1380"
 create_job ipfs-pinner-unpin    2Gi   3h  "MODE=unpin"
 
@@ -53,12 +54,10 @@ for JOB in ipfs-pinner ipfs-pinner-monitor; do
 done
 schedule_job ipfs-pinner         "17 3 * * *"
 schedule_job ipfs-pinner-monitor "17 9,21 * * *"
-
-# By hand: the backfill (it continues where it stopped), and the unpin after
-# you put a request into unpin/requests/.
-gcloud run jobs execute ipfs-pinner-backfill --region="$REGION"
-gcloud run jobs execute ipfs-pinner-unpin --region="$REGION"
 ```
+
+These commands start no upload. The two schedules start the daily job and the
+monitor job at their next time, so do step 1 of "Order" on the same day.
 
 If `RPC_URL` is set and holds an API key, store it in Secret Manager and pass
 it with `--set-secrets`, not with `--set-env-vars`.
@@ -70,9 +69,16 @@ it with `--set-secrets`, not with `--set-env-vars`.
    production first (argotorg/sourcify PR 3111, restore the compiler's metadata
    text; not merged yet on 2026-12-29). Before it, some old metadata rows hold a changed text, and
    the CID of a changed text does not match the hash in the bytecode.
-2. Run the daily job once. The first run only sets its cursor to the present.
-3. Start the backfill job. It covers every row that exists at that time. The
-   monitor job fails until the first CAR file is stored.
+2. Run the daily job once. The first run only sets its cursor to the present:
+   ```bash
+   gcloud run jobs execute ipfs-pinner --region="$REGION" --wait
+   ```
+3. Start the backfill job. It covers every row that exists at that time, and
+   it continues where it stopped, so start it again until its log says
+   `"stopped":false`. The monitor job fails until the first CAR file is stored.
+   ```bash
+   gcloud run jobs execute ipfs-pinner-backfill --region="$REGION"
+   ```
 4. Rows that arrive during the backfill are covered by the daily job. A row
    can be uploaded by both jobs. That is harmless.
 
@@ -86,6 +92,18 @@ start the job again.
 
 `/tmp` in Cloud Run is in memory. The job holds one CAR file there
 (`CAR_MAX_BYTES`, default 512 MiB), so give it 2 GiB of memory.
+
+## Unpin
+
+Put a request into `unpin/requests/` (see the README), and start the job:
+
+```bash
+gcloud run jobs execute ipfs-pinner-unpin --region="$REGION" --wait
+```
+
+If a provider does not answer, the job removes the file at the other provider,
+works on the other requests, and fails at the end. The request stays open
+until every copy is removed, so start the job again.
 
 ## Two runs at the same time
 

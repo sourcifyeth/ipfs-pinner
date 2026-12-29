@@ -9,6 +9,7 @@
 // A long run (the backfill) flushes a CAR file when it reaches CAR_MAX_FILES
 // or CAR_MAX_BYTES, and continues with a new one.
 
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CarBuilder } from './car.js';
@@ -29,8 +30,11 @@ export interface Cursor {
   done: Partial<Record<TableName, boolean>>;
   /** Number of the next CAR file. */
   seq: number;
-  /** incremental only: number of keys done, per open pin request. */
-  requests?: Record<string, number>;
+  /**
+   * incremental only: number of keys done, per open pin request. The hash of
+   * the keys shows if a request with the same name is another request.
+   */
+  requests?: Record<string, { done: number; keysHash: string }>;
 }
 
 export const cursorKey = (mode: string) => `cursors/${mode}.json`;
@@ -94,7 +98,9 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   // First finish an upload that an earlier run of this mode did not finish.
   // It moves the cursor, so it comes before the cursor read.
   const result: PinResult = { cars: [], rows: 0, counts: {} };
-  for (const manifest of await recover(deps, [mode], carPath)) result.cars.push(manifest.name);
+  const { finished: recovered, failed } = await recover(deps, [mode], carPath);
+  if (failed.length > 0) throw new Error(`Could not finish the uploads of an earlier run: ${failed.join(', ')}`);
+  for (const manifest of recovered) result.cars.push(manifest.name);
 
   let cursor = await state.read<Cursor>(key);
   if (mode === 'incremental' && !cursor) {
@@ -115,10 +121,10 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   // the cursor when that CAR file is uploaded.
   const positions = { ...cursor.positions };
   const done = { ...cursor.done };
-  // Leave out requests that are closed, so a new request can use the name again.
   const requests = mode === 'incremental' ? (await state.list('pin/requests/')).filter((k) => k.endsWith('.json')) : [];
-  const offsets: Record<string, number> = {};
-  for (const requestKey of requests) offsets[requestKey] = cursor.requests?.[requestKey] ?? 0;
+  const earlier = cursor.requests ?? {};
+  const progress: NonNullable<Cursor['requests']> = {};
+  for (const requestKey of requests) if (earlier[requestKey]) progress[requestKey] = earlier[requestKey];
   let car: CarBuilder | undefined;
   let entries: Entry[] = [];
   let counts: Record<string, number> = {};
@@ -128,7 +134,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   };
 
   const saveCursor = async () => {
-    cursor = { positions: { ...positions }, done: { ...done }, seq: cursor!.seq, requests: { ...offsets } };
+    cursor = { positions: { ...positions }, done: { ...done }, seq: cursor!.seq, requests: { ...progress } };
     await state.write(key, cursor);
   };
 
@@ -141,7 +147,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
     const finished = car.finish();
     car = undefined;
     const { name, seq } = await freeName(state, mode, cursor!.seq);
-    const next: Cursor = { positions: { ...positions }, done: { ...done }, seq: seq + 1, requests: { ...offsets } };
+    const next: Cursor = { positions: { ...positions }, done: { ...done }, seq: seq + 1, requests: { ...progress } };
     const manifest = await storeCar(deps, finished, entries, { name, mode, counts }, { key, value: next });
     cursor = next;
     log.info('Stored a CAR file', {
@@ -195,7 +201,10 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
       throw new Error(`Pin request ${requestKey} is not valid`);
     }
     const keys = normalizeKeys(request.table, request.keys);
-    let offset = offsets[requestKey] ?? 0;
+    const keysHash = createHash('sha256').update(JSON.stringify([request.table, keys])).digest('hex');
+    const before = earlier[requestKey];
+    let offset = before?.keysHash === keysHash ? before.done : 0;
+    progress[requestKey] = { done: offset, keysHash };
     while (offset < keys.length && !timeIsUp()) {
       const batch = keys.slice(offset, offset + config.batchRows);
       await limiter.wait();
@@ -206,7 +215,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
       }
       for (const row of rows) add(row);
       offset += batch.length;
-      offsets[requestKey] = offset;
+      progress[requestKey] = { done: offset, keysHash };
       await flushIfFull();
     }
     if (offset >= keys.length) finishedRequests.push(requestKey);
@@ -238,7 +247,7 @@ export async function pin(deps: PinDeps): Promise<PinResult> {
   await flush();
   for (const requestKey of finishedRequests) {
     await state.move(requestKey, requestKey.replace('pin/requests/', 'pin/done/'));
-    delete offsets[requestKey];
+    delete progress[requestKey];
   }
   if (finishedRequests.length > 0) await saveCursor();
 

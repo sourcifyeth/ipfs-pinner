@@ -1,6 +1,6 @@
 // Prints the status of each piece in one data set (read-only): node e2e/pieces.ts <dataSetId>
 import { getDetailedDataSet } from 'filecoin-pin/core/data-set';
-import { connectSynapse } from '../src/filecoin.js';
+import { connectSynapse } from '../src/filecoin-api.js';
 
 const network = (process.env.FILECOIN_NETWORK ?? 'calibration') as 'mainnet' | 'calibration';
 const synapse = await connectSynapse({ network, providerIds: [] }, 'read-only');

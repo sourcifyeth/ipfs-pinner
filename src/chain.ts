@@ -6,30 +6,34 @@ import {
   fromSecp256k1,
   SchedulePieceRemovalsPermission,
 } from '@filoz/synapse-core/session-key';
-import { getPdpDataSet } from '@filoz/synapse-core/warm-storage';
-import { getDetailedDataSet } from 'filecoin-pin/core/data-set';
 import { getStorageRunway } from 'filecoin-pin/core/payments';
 import { calibration, mainnet } from 'filecoin-pin/core/synapse';
 import { getBalance } from 'viem/actions';
-import { connectSynapse, type FilecoinSettings, isOpen } from './filecoin.js';
+import { type FilecoinSettings, KEPT_STATUSES, type Piece, connectSynapse, filecoinApi } from './filecoin-api.js';
 import type { ChainView } from './monitor.js';
+
+/** One status per piece CID. A data set can list a piece more than once; one active ID is enough. */
+export function strongestStatus(pieces: Piece[]): Map<string, string> {
+  const rank = (status?: string) => ['ONCHAIN_ORPHANED', 'ACTIVE'].indexOf(status ?? '');
+  const out = new Map<string, string>();
+  for (const { cid, status } of pieces) if (!out.has(cid) || rank(status) > rank(out.get(cid))) out.set(cid, status);
+  return out;
+}
 
 export async function filecoinChainView(settings: FilecoinSettings): Promise<ChainView> {
   const synapse = await connectSynapse(settings, 'read-only');
+  const api = filecoinApi(synapse);
   return {
     async dataSet(dataSetId) {
-      if ((await getPdpDataSet(synapse.client, { dataSetId: BigInt(dataSetId) })) == null) {
-        return { live: false, pieces: new Map() };
+      const dataSet = await api.dataSet(BigInt(dataSetId));
+      return { live: dataSet?.open ?? false, pieces: strongestStatus(dataSet?.pieces ?? []) };
+    },
+    async storedPieces() {
+      const out = new Set<string>();
+      for (const { id } of await api.ourDataSets()) {
+        for (const p of (await api.dataSet(id))?.pieces ?? []) if (KEPT_STATUSES.includes(p.status)) out.add(p.cid);
       }
-      const summary = await getDetailedDataSet(synapse, BigInt(dataSetId), { includePieces: true });
-      const pieces = new Map<string, string>();
-      for (const { pieceCid, status } of summary.pieces ?? []) {
-        // A data set can list a piece more than once. One active ID is enough.
-        if (pieces.get(pieceCid) === 'ACTIVE') continue;
-        if (pieces.get(pieceCid) === 'ONCHAIN_ORPHANED' && status !== 'ACTIVE') continue;
-        pieces.set(pieceCid, status);
-      }
-      return { live: isOpen(summary), pieces };
+      return out;
     },
     async filBalance() {
       // Not checkFILBalance of filecoin-pin: it answers 0 when the request fails.

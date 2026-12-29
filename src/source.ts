@@ -119,21 +119,26 @@ const TABLES: Record<TableName, TableDef> = {
 
 const QUERY_TRIES = 5;
 
+/** Connection settings come from the standard PG* environment variables. */
+const newClient = () => new pg.Client({ application_name: 'ipfs-pinner', statement_timeout: 60_000 });
+
 export class PgSource implements RowSource {
   private client?: pg.Client;
+  private pause: (ms: number) => Promise<unknown> = sleep;
 
-  private constructor() {}
+  private constructor(private create: () => pg.Client) {}
 
-  static async connect(): Promise<PgSource> {
-    const source = new PgSource();
+  /** The arguments are for tests. */
+  static async connect(create = newClient, options: { pause?: (ms: number) => Promise<unknown> } = {}): Promise<PgSource> {
+    const source = new PgSource(create);
+    source.pause = options.pause ?? sleep;
     await source.connected();
     return source;
   }
 
   private async connected(): Promise<pg.Client> {
     if (this.client) return this.client;
-    // Connection settings come from the standard PG* environment variables.
-    const client = new pg.Client({ application_name: 'ipfs-pinner', statement_timeout: 60_000 });
+    const client = this.create();
     // An upload takes minutes. If the connection ends in that time (a restart
     // of the database, for example), pg emits "error". Without a handler, that
     // would end the process. The next query connects again.
@@ -161,7 +166,7 @@ export class PgSource implements RowSource {
           if (this.client === client) this.client = undefined;
           await client.end().catch(() => {});
         }
-        await sleep(2000 * 2 ** attempt);
+        await this.pause(2000 * 2 ** attempt);
       }
     }
   }

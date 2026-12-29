@@ -46,8 +46,10 @@ A run can stop at any point. Before each upload, `src/journal.ts` writes a
 pending record with the rows and the piece CID. The next run reads the same
 rows again, builds the same CAR file, and stores it only at providers that do
 not have it. If one of the rows changed or is gone, it removes the piece and
-starts again from the cursor. So each piece at a provider is known to the
-state store, and `unpin` finds it.
+starts again from the cursor. A transaction of the stopped run can land late,
+so the piece is removed again by each run until one hour has passed. So each
+piece at a provider is known to the state store, and `unpin` finds it. The
+monitor checks this.
 
 A row can be in two CAR files (the overlap of the incremental and the backfill
 run). Equal content gives equal CIDs, so this costs a little storage.
@@ -85,8 +87,11 @@ The `unpin` run then:
    with the same text), the piece stays,
 6. moves the request to `unpin/done/` with the result.
 
-The run fails, and the request stays open, if no CAR file ever had one of the
-removed rows. This finds typing errors. If the key is correct (the pin rule
+If one CAR file or one provider fails, the run works on the others, keeps the
+affected requests open, and fails at the end. Start it again.
+
+The run also fails, and the request stays open, if no CAR file ever had one of
+the removed rows. This finds typing errors. If the key is correct (the pin rule
 skipped the row, or it was deleted before the daily run), add
 `"allowMissing": true` to the request.
 
@@ -99,7 +104,8 @@ The `monitor` run exits with code 1 and logs an ERROR line for each failed check
 - there is at least one CAR file;
 - each CAR file has a copy at each provider in `PROVIDER_IDS`;
 - each copy's data set is live and not terminated, and lists the piece as active;
-- no data set still has a piece that the unpin mode removed;
+- no data set still has a piece that the unpin mode removed, or a piece that
+  no record in the state store names;
 - for a sample of files (always some from the newest CAR file): IPNI lists
   each provider for the CID, and each provider serves a block whose sha256
   matches the CID;
@@ -142,7 +148,7 @@ State layout:
 cursors/incremental.json   cursors/backfill.json
 locks/<mode>.json
 pending/<name>.json        pending/<name>.entries.json.gz    (uploads that are not finished)
-abandoned/<name>-<time>.entries.json.gz                      (rows of removed unfinished uploads)
+abandoned/<name>-<time>.json  .entries.json.gz               (unfinished uploads that were removed)
 manifests/<name>.json      manifests/<name>.entries.json.gz
 unpin/requests/*.json      unpin/done/*.json
 pin/requests/*.json        pin/done/*.json      (rows that changed without a new created_at)

@@ -42,6 +42,8 @@ export class DirUploader implements Uploader {
   stored = 0;
   /** Providers that do not accept uploads. Set by a test. */
   down = new Set<string>();
+  /** Providers that do not accept removals. Set by a test. */
+  stuck = new Set<string>();
 
   constructor(
     private dir: string,
@@ -85,10 +87,12 @@ export class DirUploader implements Uploader {
 
   async removePiece(pieceCid: string): Promise<string[]> {
     const out: string[] = [];
-    for (const { providerId } of (await this.findCopies(pieceCid)).copies) {
+    const { copies } = await this.findCopies(pieceCid);
+    for (const { providerId } of copies.filter((c) => !this.stuck.has(c.providerId))) {
       await rm(join(this.dir, `provider-${providerId}`, `${pieceCid}.car`));
       out.push(`fake-tx-${providerId}-${pieceCid}`);
     }
+    if (out.length < copies.length) throw new Error(`Piece ${pieceCid} is not removed everywhere`);
     return out;
   }
 

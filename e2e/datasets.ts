@@ -1,6 +1,6 @@
 // Lists the data sets of WALLET_ADDRESS (read-only): id, provider, metadata, live.
 import { listDataSets } from 'filecoin-pin/core/data-set';
-import { connectSynapse } from '../src/filecoin.js';
+import { connectSynapse } from '../src/filecoin-api.js';
 
 const network = (process.env.FILECOIN_NETWORK ?? 'calibration') as 'mainnet' | 'calibration';
 const synapse = await connectSynapse({ network, providerIds: [] }, 'read-only');

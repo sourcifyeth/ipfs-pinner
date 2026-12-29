@@ -113,3 +113,14 @@ Run with the journal (`src/journal.ts`), providers 2 and 9, data set tag
 | unpin of a row with its own text | replacement at both, old piece removed at both, confirmed by a new read of the chain |
 | monitor with an empty state store, and without a daily job | fails, as it must |
 | RPC address with a key that cannot be reached | the key is not in the log |
+
+After the second review (tag `sourcify-ipfs-pinner-r2`):
+
+| Case | Result |
+|---|---|
+| provider 9 refuses the piece (the test deposit was too low), then a row of it is deleted and unpin runs | the backfill fails; unpin removes the copy at provider 2 and keeps the request open |
+| backfill, unpin of a row, first daily run, monitor | all pass; the old piece is removed at both |
+
+The first monitor run failed for one file: IPNI (cid.contact) keeps an answer
+for about 2 hours, and an earlier test had asked for that file too soon. The
+next run passed. In production the monitor runs 6 hours after the daily job.

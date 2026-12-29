@@ -57,28 +57,40 @@ export class Locks {
         }),
     );
     const until = now() + (options.waitMs ?? 15 * 60_000);
-    // A fixed order, so two runs that need the same locks cannot block each other.
-    for (const name of [...names].sort()) {
-      while (!(await locks.take(name))) {
-        if (now() >= until) {
-          await locks.release();
-          throw new Error(`Another run holds the lock "${name}"`);
-        }
-        log.info('Waiting for another run', { lock: name });
-        await wait(POLL_MS);
-      }
-    }
+    // Start now: a lock that is already ours must not end during the wait for the next one.
     locks.timer = setInterval(() => void locks.renew(), RENEW_MS);
     locks.timer.unref();
-    return locks;
+    // A fixed order, so two runs that need the same locks cannot block each other.
+    try {
+      for (const name of [...names].sort()) {
+        while (!(await locks.take(name))) {
+          if (now() >= until) throw new Error(`Another run holds the lock "${name}"`);
+          log.info('Waiting for another run', { lock: name });
+          await wait(POLL_MS);
+          await locks.renew();
+        }
+      }
+      // Work starts only when all locks are ours at the same time.
+      await locks.renew();
+      if (names.some((name) => !locks.held.has(name))) {
+        throw new Error(`Lost a lock while waiting for all of: ${names.join(', ')}`);
+      }
+      return locks;
+    } catch (error) {
+      await locks.release();
+      throw error;
+    }
   }
 
-  /** Takes or renews one lock. */
-  private async take(name: string): Promise<boolean> {
+  /**
+   * Takes a free lock, or renews our own. A renewal fails when another run
+   * had the lock in the meantime, also when that run is finished.
+   */
+  private async take(name: string, renewal = false): Promise<boolean> {
     const current = await this.state.readVersion<LockDocument>(lockKey(name));
-    const free =
-      !current || current.value.holder === this.holder || Date.parse(current.value.expiresAt) <= this.now();
-    if (!free) return false;
+    const ours = current?.value.holder === this.holder;
+    const free = !current || Date.parse(current.value.expiresAt) <= this.now();
+    if (!ours && (renewal || !free)) return false;
     const expires = this.now() + TTL_MS;
     const value: LockDocument = { holder: this.holder, expiresAt: new Date(expires).toISOString() };
     if (!(await this.state.writeIf(lockKey(name), value, current?.version ?? null))) {
@@ -95,7 +107,7 @@ export class Locks {
     for (const [name, expires] of [...this.held]) {
       let ours = true;
       try {
-        ours = await this.take(name);
+        ours = await this.take(name, true);
       } catch (error) {
         log.warn('Could not renew the lock', { lock: name, error: String(error) });
         // Try again at the next interval, but stop before another run can take it.
