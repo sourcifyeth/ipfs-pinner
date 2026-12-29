@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { filecoinChainView } from './chain.js';
 import { readConfig } from './config.js';
 import { FilecoinUploader } from './filecoin.js';
+import { Locks } from './lock.js';
 import { log } from './log.js';
 import { monitor } from './monitor.js';
 import { pin } from './pin.js';
@@ -34,12 +35,25 @@ async function main(): Promise<number> {
     ? new DirUploader(process.env.UPLOAD_DIR)
     : await FilecoinUploader.create(filecoin);
   const workDir = await mkdtemp(join(tmpdir(), 'ipfs-pinner-'));
-  const source = await PgSource.connect();
+  const locks = await Locks.acquire(state, config.mode === 'unpin' ? ['backfill', 'incremental', 'unpin'] : [config.mode]);
+  // Cloud Run sends SIGTERM before it kills a job. Free the lock, so the next
+  // run does not have to wait. The journal keeps an unfinished upload.
+  const stop = (signal: string) => {
+    log.warn('Stopped by a signal', { signal });
+    void locks.release().finally(() => process.exit(1));
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
   try {
-    if (config.mode === 'unpin') await unpin({ source, state, uploader, workDir });
-    else await pin({ config, source, state, uploader, workDir });
+    const source = await PgSource.connect();
+    try {
+      if (config.mode === 'unpin') await unpin({ source, state, uploader, workDir });
+      else await pin({ config, source, state, uploader, workDir });
+    } finally {
+      await source.close();
+    }
   } finally {
-    await source.close();
+    await locks.release();
   }
   return 0;
 }

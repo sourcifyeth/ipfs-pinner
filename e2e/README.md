@@ -99,3 +99,17 @@ run must create new data sets:
 
 These files were also in the older calibration pieces, so the Kubo fetch alone
 does not prove that the new pieces serve them.
+
+### Stops, a missing copy, and equal files (calibration, 2026-12-29)
+
+Run with the journal (`src/journal.ts`), providers 2 and 9, data set tag
+`sourcify-ipfs-pinner-journal`:
+
+| Case | Result |
+|---|---|
+| `kill -9` of a backfill after both providers had the piece, before the manifest write; then unpin of a row of that piece | unpin finished the upload first, without a new upload, and then found the row |
+| the deleted row has the same text as another row, so the new CAR file is the same piece | the piece stayed active at both providers, only the manifest changed |
+| `kill -9` after the transaction of provider 2, before provider 9; then a new row arrives | the next run stored the first piece only at provider 9, and the new row as its own piece at both |
+| unpin of a row with its own text | replacement at both, old piece removed at both, confirmed by a new read of the chain |
+| monitor with an empty state store, and without a daily job | fails, as it must |
+| RPC address with a key that cannot be reached | the key is not in the log |

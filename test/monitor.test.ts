@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { listManifests } from '../src/manifest.js';
 import { type ChainView, monitor } from '../src/monitor.js';
-import { pin } from '../src/pin.js';
+import { cursorKey, pin } from '../src/pin.js';
 import { cidFromString } from '../src/unixfs.js';
 import { addFixtureRows, config, readCar, setup } from './helpers.js';
 
@@ -26,9 +26,17 @@ async function world(faults: {
   rateLimited?: number;
   /** Every provider request answers 429. */
   alwaysRateLimited?: boolean;
+  fil?: number;
+  /** The state store is empty, as with a wrong STATE_BUCKET. */
+  emptyState?: boolean;
+  noCursor?: boolean;
+  cursorAt?: string;
+  pendingSince?: string;
+  /** The unpin mode removed this piece, but the data set still has it. */
+  removedPieceActive?: boolean;
 } = {}) {
   const t = setup();
-  addFixtureRows(t.source);
+  addFixtureRows(t.source, '2026-11-30T12:00:00.000Z');
   const settings = config({ mode: 'incremental', incrementalStart: '2025-01-01T00:00:00.000Z' });
   await pin({ ...t, config: settings, now: () => new Date('2026-12-01T00:00:00.000Z') });
   const [manifest] = await listManifests(t.state);
@@ -37,10 +45,25 @@ async function world(faults: {
     await t.state.write(`manifests/${manifest.name}.json`, manifest);
   }
 
+  if (faults.noCursor) await t.state.remove(cursorKey('incremental'));
+  if (faults.cursorAt) {
+    await t.state.write(cursorKey('incremental'), { positions: { sources: faults.cursorAt }, done: {}, seq: 1 });
+  }
+  if (faults.pendingSince) {
+    await t.state.write('pending/x.json', { manifest: { ...manifest, name: 'x', createdAt: faults.pendingSince } });
+  }
+  if (faults.removedPieceActive) {
+    const removal = { at: NOW.toISOString(), transactions: ['0x1'] };
+    await t.state.write('manifests/old.json', { ...manifest, name: 'old', pieceCid: 'old-piece', removal });
+  }
+
   const chain: ChainView = {
     async dataSet() {
-      const pieces = new Map(faults.pieceMissing ? [] : [[manifest.pieceCid, 'ACTIVE']]);
+      const pieces = new Map(faults.pieceMissing ? [] : [[manifest.pieceCid, 'ACTIVE'], ['old-piece', 'ACTIVE']]);
       return { live: !faults.dataSetDown, pieces };
+    },
+    async filBalance() {
+      return faults.fil ?? 5;
     },
     async runwayDays() {
       return faults.runwayDays ?? 200;
@@ -72,7 +95,7 @@ async function world(faults: {
 
   return monitor({
     config: settings,
-    state: t.state,
+    state: faults.emptyState ? setup().state : t.state,
     chain,
     fetch: fakeFetch,
     now: () => NOW,
@@ -101,6 +124,13 @@ const FAULTS: [string, Parameters<typeof world>[0], string][] = [
   ['IPNI does not list a provider', { ipniMissing: 'provider-1.test' }, 'IPNI does not list the provider for the CID'],
   ['payment runway is short', { runwayDays: 10 }, 'Payment runway is short: top up the Filecoin Pay deposit'],
   ['session key expires soon', { sessionDays: 5 }, 'Session key expires soon: the wallet owner must renew it'],
+  ['the state store is empty', { emptyState: true }, 'There are no CAR files in the state store'],
+  ['the incremental job never ran', { noCursor: true }, 'The incremental job never ran'],
+  ['the incremental cursor is old', { cursorAt: '2026-01-01 00:00:00.123456+00' }, 'The incremental job is behind'],
+  ['the cursor time cannot be read', { cursorAt: 'yesterday' }, 'The incremental job is behind'],
+  ['an upload is stuck', { pendingSince: '2026-11-20T00:00:00.000Z' }, 'An upload did not finish for too long'],
+  ['a removed piece is active', { removedPieceActive: true }, 'A removed piece is still in the data set'],
+  ['the wallet has little FIL', { fil: 0.05 }, 'The owner wallet has too little FIL: uploads stop below 0.1 FIL'],
   ['only one copy', { oneCopy: true }, 'CAR file is not at the expected providers'],
 ];
 

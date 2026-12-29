@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import pg from 'pg';
+import { log, sleep } from './log.js';
 
 export const TABLE_NAMES = ['sources', 'compiled_contracts_metadata'] as const;
 export type TableName = (typeof TABLE_NAMES)[number];
@@ -49,6 +50,33 @@ export const FIRST_KEY: Record<TableName, string> = {
   sources: '',
   compiled_contracts_metadata: '00000000-0000-0000-0000-000000000000',
 };
+
+const KEY_FORMAT: Record<TableName, RegExp> = {
+  sources: /^[0-9a-f]{64}$/,
+  compiled_contracts_metadata: /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+};
+
+/**
+ * The keys of a request file in the form of Row.key: lowercase, and without
+ * "0x" or "\\x" before a hash. A key in another form would match no row and no
+ * manifest entry. Throws on a key that cannot be a key of the table.
+ */
+export function normalizeKeys(table: TableName, keys: unknown[]): string[] {
+  const out = keys.map((key) => {
+    const text = String(key).trim().toLowerCase().replace(/^(0x|\\x)/, '');
+    if (!KEY_FORMAT[table].test(text)) throw new Error(`"${String(key)}" is not a key of the table ${table}`);
+    return text;
+  });
+  return [...new Set(out)];
+}
+
+/** Errors that a new connection can solve: a lost connection, or a database that restarts. */
+function isConnectionError(error: unknown): boolean {
+  const { code, message } = error as { code?: string; message?: string };
+  if (code && /^(08|57P0)/.test(code)) return true;
+  if (code && ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENOENT'].includes(code)) return true;
+  return /connection terminated|not queryable|connection ended/i.test(message ?? '');
+}
 
 interface TableDef {
   keySelect: string;
@@ -89,15 +117,53 @@ const TABLES: Record<TableName, TableDef> = {
   },
 };
 
+const QUERY_TRIES = 5;
+
 export class PgSource implements RowSource {
-  private constructor(private client: pg.Client) {}
+  private client?: pg.Client;
+
+  private constructor() {}
 
   static async connect(): Promise<PgSource> {
+    const source = new PgSource();
+    await source.connected();
+    return source;
+  }
+
+  private async connected(): Promise<pg.Client> {
+    if (this.client) return this.client;
     // Connection settings come from the standard PG* environment variables.
     const client = new pg.Client({ application_name: 'ipfs-pinner', statement_timeout: 60_000 });
+    // An upload takes minutes. If the connection ends in that time (a restart
+    // of the database, for example), pg emits "error". Without a handler, that
+    // would end the process. The next query connects again.
+    client.on('error', (error) => {
+      log.warn('Lost the database connection', { error: String(error) });
+      if (this.client === client) this.client = undefined;
+    });
     await client.connect();
     await client.query('SET default_transaction_read_only = on');
-    return new PgSource(client);
+    this.client = client;
+    return client;
+  }
+
+  /** Runs a query. After a lost connection it connects and asks again; every query only reads. */
+  private async query(text: string, values: unknown[]): Promise<pg.QueryResult> {
+    for (let attempt = 1; ; attempt++) {
+      let client: pg.Client | undefined;
+      try {
+        client = await this.connected();
+        return await client.query(text, values);
+      } catch (error) {
+        if (attempt >= QUERY_TRIES || !isConnectionError(error)) throw error;
+        log.warn('Database query failed, trying again', { attempt, error: String(error) });
+        if (client) {
+          if (this.client === client) this.client = undefined;
+          await client.end().catch(() => {});
+        }
+        await sleep(2000 * 2 ** attempt);
+      }
+    }
   }
 
   private select(table: TableName): string {
@@ -120,7 +186,7 @@ export class PgSource implements RowSource {
 
   async readByKey(table: TableName, afterKey: string, limit: number): Promise<Row[]> {
     const def = TABLES[table];
-    const result = await this.client.query(
+    const result = await this.query(
       `${this.select(table)} WHERE ${def.keyColumn} > ${def.keyParam} ORDER BY ${def.keyColumn} LIMIT $2`,
       [afterKey, limit],
     );
@@ -128,14 +194,14 @@ export class PgSource implements RowSource {
   }
 
   async readByCreatedAt(table: TableName, after: string, until: string, limit: number): Promise<Row[]> {
-    const result = await this.client.query(
+    const result = await this.query(
       `${this.select(table)} WHERE created_at > $1::timestamptz AND created_at <= $2::timestamptz ORDER BY created_at LIMIT $3`,
       [after, until, limit],
     );
     const rows = this.toRows(table, result);
     if (rows.length < limit) return rows;
     const last = rows[rows.length - 1].createdAt;
-    const group = await this.client.query(`${this.select(table)} WHERE created_at = $1::timestamptz`, [last]);
+    const group = await this.query(`${this.select(table)} WHERE created_at = $1::timestamptz`, [last]);
     const seen = new Set(rows.map((r) => r.key));
     for (const row of this.toRows(table, group)) {
       if (!seen.has(row.key)) rows.push(row);
@@ -146,17 +212,18 @@ export class PgSource implements RowSource {
   async readByKeys(table: TableName, keys: string[]): Promise<Row[]> {
     if (keys.length === 0) return [];
     const def = TABLES[table];
-    const result = await this.client.query(`${this.select(table)} WHERE ${def.keyColumn} = ${def.keysParam}`, [keys]);
+    const result = await this.query(`${this.select(table)} WHERE ${def.keyColumn} = ${def.keysParam}`, [keys]);
     return this.toRows(table, result);
   }
 
   async timeMinus(minutes: number): Promise<string> {
-    const result = await this.client.query(`SELECT (now() - make_interval(mins => $1))::text AS t`, [minutes]);
+    const result = await this.query(`SELECT (now() - make_interval(mins => $1))::text AS t`, [minutes]);
     return result.rows[0].t;
   }
 
   async close(): Promise<void> {
-    await this.client.end();
+    await this.client?.end();
+    this.client = undefined;
   }
 }
 

@@ -37,7 +37,15 @@ export interface Manifest {
   /** Set when the unpin mode replaced this CAR file. */
   replacedBy?: string;
   /** Set when the piece removal was scheduled at the providers. */
-  removal?: { at: string; transactions: string[] };
+  removal?: {
+    at: string;
+    transactions: string[];
+    /**
+     * The piece itself stays, because this other live CAR file is the same
+     * piece. Then no removal was scheduled.
+     */
+    pieceKeptFor?: string;
+  };
 }
 
 export const manifestKey = (name: string) => `manifests/${name}.json`;

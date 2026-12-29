@@ -36,6 +36,8 @@ export interface Config {
   monitorSample: number;
   minRunwayDays: number;
   minSessionDays: number;
+  /** Uploads stop when the owner wallet has less than 0.1 FIL. */
+  minFil: number;
 }
 
 export function readConfig(): Config {
@@ -59,7 +61,7 @@ export function readConfig(): Config {
     carMaxFiles: number('CAR_MAX_FILES', 200_000),
     carMaxBytes: number('CAR_MAX_BYTES', 512 * 1024 * 1024),
     maxBytesPerSecond: number('MAX_BYTES_PER_SECOND', 0),
-    lagMinutes: number('LAG_MINUTES', 15),
+    lagMinutes: number('LAG_MINUTES', 60),
     maxRunMinutes: number('MAX_RUN_MINUTES', 0),
     incrementalStart: process.env.INCREMENTAL_START || undefined,
     network,
@@ -67,5 +69,6 @@ export function readConfig(): Config {
     monitorSample: number('MONITOR_SAMPLE', 20),
     minRunwayDays: number('MIN_RUNWAY_DAYS', 30),
     minSessionDays: number('MIN_SESSION_DAYS', 30),
+    minFil: number('MIN_FIL', 0.2),
   };
 }

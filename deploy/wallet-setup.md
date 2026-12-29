@@ -21,7 +21,9 @@ All commands below run on the owner's own machine, with the owner key in
 
 The wallet needs two tokens on Filecoin mainnet (chain 314):
 
-- FIL, for the gas of the owner's own transactions (steps 2 and 4).
+- FIL, for the gas of the owner's own transactions (steps 2 and 4). Keep at
+  least 0.2 FIL in the wallet at all times: Filecoin Pin refuses an upload
+  when the wallet has less than 0.1 FIL. The monitor job checks this.
 - USDFC, the stablecoin that pays the providers. One way to get it: swap FIL
   to USDFC on SushiSwap on Filecoin. Read the USDFC terms first: they exclude
   some regions.
@@ -30,8 +32,19 @@ The wallet needs two tokens on Filecoin mainnet (chain 314):
 
 ```bash
 npx filecoin-pin payments setup --auto --network mainnet
-npx filecoin-pin payments fund --days 365 --network mainnet
+npx filecoin-pin payments fund --amount 50 --network mainnet
 npx filecoin-pin payments status --network mainnet
+```
+
+`payments fund --amount 50` sets the deposit to 50 USDFC, enough for the
+backfill (estimate: 10 to 35 USD). A new wallet needs `--amount`: without
+stored data there is no spend, and `--days` stops with "No active spend
+detected".
+
+After the backfill, set the deposit by time:
+
+```bash
+npx filecoin-pin payments fund --days 365 --network mainnet
 ```
 
 `payments fund --days N` deposits (or withdraws) USDFC so that the current

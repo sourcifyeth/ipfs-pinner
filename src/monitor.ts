@@ -8,15 +8,22 @@
 
 import { createHash } from 'node:crypto';
 import type { Config } from './config.js';
+import { listPending } from './journal.js';
 import { log, sleep } from './log.js';
 import { type Entry, type Manifest, isLive, listManifests, readEntries } from './manifest.js';
+import { type Cursor, cursorKey } from './pin.js';
 import type { StateStore } from './state.js';
 import { cidFromString } from './unixfs.js';
 
 /** What the monitor reads from the chain. A fake in tests. */
 export interface ChainView {
-  /** Is the data set live, and the status of each piece in it (by piece CID). */
+  /**
+   * Does the data set exist, without a planned end, and the status of each
+   * piece in it (by piece CID).
+   */
   dataSet(dataSetId: string): Promise<{ live: boolean; pieces: Map<string, string> }>;
+  /** FIL in the owner wallet. */
+  filBalance(): Promise<number>;
   /** Days until the payment account needs a top-up. */
   runwayDays(): Promise<number>;
   /** When the first of the session key's grants expires. undefined: no session key in use. */
@@ -42,8 +49,11 @@ export interface MonitorReport {
   checked: { manifests: number; files: number };
 }
 
-/** Max days without a new incremental CAR file. Sourcify gets new verifications every day. */
-const MAX_DAYS_WITHOUT_CAR = 3;
+/** Max age of the incremental cursor. Sourcify gets new verifications every day. */
+const MAX_CURSOR_DAYS = 3;
+
+/** Max age of an upload that did not finish. */
+const MAX_PENDING_DAYS = 2;
 
 /** Tries per request. A provider answers 429 when the monitor asks too fast. */
 const TRIES = 4;
@@ -97,23 +107,30 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     log.error(message, fields);
   };
 
-  const manifests = (await listManifests(state)).filter(isLive);
+  const all = await listManifests(state);
+  const manifests = all.filter(isLive);
+  // Nothing to check is not a success: a wrong STATE_BUCKET looks like this.
+  if (manifests.length === 0) fail('There are no CAR files in the state store');
   const expected = config.providerIds.map(String).sort();
 
   // 1. Two copies per CAR file, at the configured providers, in live data
   //    sets that still list the piece.
   const dataSets = new Map<string, { live: boolean; pieces: Map<string, string> }>();
+  const readDataSet = async (id: string) => {
+    let dataSet = dataSets.get(id);
+    if (!dataSet) {
+      dataSet = await chain.dataSet(id);
+      dataSets.set(id, dataSet);
+    }
+    return dataSet;
+  };
   for (const manifest of manifests) {
     const providers = manifest.copies.map((c) => c.providerId).sort();
     if (JSON.stringify(providers) !== JSON.stringify(expected)) {
       fail('CAR file is not at the expected providers', { name: manifest.name, providers, expected });
     }
     for (const copy of manifest.copies) {
-      let dataSet = dataSets.get(copy.dataSetId);
-      if (!dataSet) {
-        dataSet = await chain.dataSet(copy.dataSetId);
-        dataSets.set(copy.dataSetId, dataSet);
-      }
+      const dataSet = await readDataSet(copy.dataSetId);
       if (!dataSet.live) {
         fail('Data set is not live', { name: manifest.name, dataSetId: copy.dataSetId });
       }
@@ -129,11 +146,36 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     }
   }
 
-  // 2. The incremental job still produces CAR files.
-  const incremental = manifests.filter((m) => m.mode === 'incremental');
-  const latest = incremental.map((m) => m.createdAt).sort().at(-1);
-  if (latest && now().getTime() - Date.parse(latest) > MAX_DAYS_WITHOUT_CAR * 86_400_000) {
-    fail('No new incremental CAR file for too long', { latest });
+  //    A piece that the unpin mode removed must not be active again.
+  const livePieces = new Set(manifests.map((m) => m.pieceCid));
+  for (const manifest of all.filter((m) => !isLive(m) && !livePieces.has(m.pieceCid))) {
+    for (const copy of manifest.copies) {
+      const status = (await readDataSet(copy.dataSetId)).pieces.get(manifest.pieceCid);
+      if (status === 'ACTIVE' || status === 'ONCHAIN_ORPHANED') {
+        fail('A removed piece is still in the data set', {
+          name: manifest.name,
+          dataSetId: copy.dataSetId,
+          pieceCid: manifest.pieceCid,
+          status,
+        });
+      }
+    }
+  }
+
+  // 2. The incremental job still reads new rows, and no upload is stuck.
+  const age = (time: string) => (now().getTime() - Date.parse(time)) / 86_400_000;
+  const cursor = await state.read<Cursor>(cursorKey('incremental'));
+  if (!cursor) fail('The incremental job never ran');
+  for (const [table, position] of Object.entries(cursor?.positions ?? {})) {
+    // The negated form also catches a time that cannot be read (NaN).
+    if (!(age(position) <= MAX_CURSOR_DAYS)) {
+      fail('The incremental job is behind', { table, position });
+    }
+  }
+  for (const { manifest } of await listPending(state)) {
+    if (!(age(manifest.createdAt) <= MAX_PENDING_DAYS)) {
+      fail('An upload did not finish for too long', { name: manifest.name, createdAt: manifest.createdAt });
+    }
   }
 
   // 3. Sample files: IPNI knows each provider for the CID, and each provider
@@ -198,6 +240,10 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
   if (runway < config.minRunwayDays) {
     fail('Payment runway is short: top up the Filecoin Pay deposit', { runwayDays: runway });
   }
+  const fil = await chain.filBalance();
+  if (fil < config.minFil) {
+    fail('The owner wallet has too little FIL: uploads stop below 0.1 FIL', { fil });
+  }
   const expiry = await chain.sessionExpiry();
   if (expiry && expiry.getTime() - now().getTime() < config.minSessionDays * 86_400_000) {
     fail('Session key expires soon: the wallet owner must renew it', { expiry: expiry.toISOString() });
@@ -208,6 +254,6 @@ export async function monitor(deps: MonitorDeps): Promise<MonitorReport> {
     failures,
     checked: { manifests: manifests.length, files: picked.length },
   };
-  log.info('Monitor finished', { ...report, runwayDays: runway, sessionExpiry: expiry?.toISOString() });
+  log.info('Monitor finished', { ...report, runwayDays: runway, fil, sessionExpiry: expiry?.toISOString() });
   return report;
 }

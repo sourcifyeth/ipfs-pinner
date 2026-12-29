@@ -1,5 +1,5 @@
 // Small documents that the job keeps between runs: the cursors, one manifest
-// per CAR file, and the unpin requests.
+// per CAR file, the pending records, the locks, and the unpin requests.
 // In Cloud Run they live in a GCS bucket. For local runs they live in a folder.
 
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -14,6 +14,15 @@ export interface StateStore {
   /** Keys that start with the prefix, in text order. */
   list(prefix: string): Promise<string[]>;
   move(from: string, to: string): Promise<void>;
+  /** Deletes a document. No error if it does not exist. */
+  remove(key: string): Promise<void>;
+  /** A document with its version, for writeIf. */
+  readVersion<T>(key: string): Promise<{ value: T; version: string } | undefined>;
+  /**
+   * Writes only if the document still has this version (null: only if it does
+   * not exist). Returns false, and writes nothing, if another run was faster.
+   */
+  writeIf(key: string, value: unknown, version: string | null): Promise<boolean>;
 }
 
 const json = (value: unknown) =>
@@ -78,6 +87,22 @@ export class DirStateStore implements StateStore {
   async remove(key: string): Promise<void> {
     await rm(join(this.dir, key), { force: true });
   }
+
+  // The version of a local document is its text. The check and the write are
+  // two steps, so this store is for tests and for one local run at a time.
+  async readVersion<T>(key: string): Promise<{ value: T; version: string } | undefined> {
+    const data = await this.readBytes(key);
+    if (data === undefined) return undefined;
+    const version = data.toString('utf8');
+    return { value: JSON.parse(version) as T, version };
+  }
+
+  async writeIf(key: string, value: unknown, version: string | null): Promise<boolean> {
+    const current = await this.readBytes(key);
+    if ((current?.toString('utf8') ?? null) !== version) return false;
+    await this.write(key, value);
+    return true;
+  }
 }
 
 export class GcsStateStore implements StateStore {
@@ -117,5 +142,36 @@ export class GcsStateStore implements StateStore {
 
   async move(from: string, to: string): Promise<void> {
     await this.bucket.file(from).move(to);
+  }
+
+  async remove(key: string): Promise<void> {
+    await this.bucket.file(key).delete({ ignoreNotFound: true });
+  }
+
+  // The version is the object generation of GCS. GCS itself checks it.
+  async readVersion<T>(key: string): Promise<{ value: T; version: string } | undefined> {
+    try {
+      const [metadata] = await this.bucket.file(key).getMetadata();
+      const version = String(metadata.generation);
+      const [data] = await this.bucket.file(key, { generation: version }).download();
+      return { value: JSON.parse(data.toString('utf8')) as T, version };
+    } catch (error) {
+      if ((error as { code?: number }).code === 404) return undefined;
+      throw error;
+    }
+  }
+
+  async writeIf(key: string, value: unknown, version: string | null): Promise<boolean> {
+    try {
+      await this.bucket.file(key).save(json(value), {
+        contentType: 'application/json',
+        resumable: false,
+        preconditionOpts: { ifGenerationMatch: version ?? 0 },
+      });
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code === 412) return false;
+      throw error;
+    }
   }
 }

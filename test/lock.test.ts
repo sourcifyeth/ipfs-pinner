@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Locks } from '../src/lock.js';
+import { redact } from '../src/log.js';
+import { setup } from './helpers.js';
+
+const MINUTE = 60_000;
+
+/** A clock that only moves when somebody sleeps. */
+function clock() {
+  const c = { time: Date.parse('2026-12-01T00:00:00.000Z'), now: () => c.time, sleep: async (ms: number) => void (c.time += ms) };
+  return c;
+}
+
+test('lock: the daily job and the backfill run together, but unpin waits for both', async () => {
+  const { state } = setup();
+  const c = clock();
+  const daily = await Locks.acquire(state, ['incremental'], c);
+  const backfill = await Locks.acquire(state, ['backfill'], c);
+  const all = ['backfill', 'incremental', 'unpin'];
+  await assert.rejects(Locks.acquire(state, all, { ...c, waitMs: MINUTE }), /holds the lock "backfill"/);
+  await backfill.release();
+  await assert.rejects(Locks.acquire(state, all, { ...c, waitMs: MINUTE }), /holds the lock "incremental"/);
+  await daily.release();
+  const unpin = await Locks.acquire(state, all, { ...c, waitMs: 0 });
+  await assert.rejects(Locks.acquire(state, ['incremental'], { ...c, waitMs: 0 }));
+  await unpin.release();
+});
+
+test('lock: a killed run holds its lock for 10 minutes, so a retry waits and then runs', async () => {
+  const { state } = setup();
+  const c = clock();
+  await Locks.acquire(state, ['incremental'], c);
+  const start = c.time;
+  await (await Locks.acquire(state, ['incremental'], c)).release();
+  assert.ok(c.time - start >= 10 * MINUTE && c.time - start < 11 * MINUTE);
+});
+
+test('lock: a live run renews its lock, and stops when another run has it', async () => {
+  const { state } = setup();
+  const c = clock();
+  const lost: string[] = [];
+  const locks = await Locks.acquire(state, ['backfill'], { ...c, onLost: (name) => lost.push(name) });
+  for (let i = 0; i < 20; i++) {
+    c.time += 2 * MINUTE;
+    await locks.renew();
+  }
+  await assert.rejects(Locks.acquire(state, ['backfill'], { ...c, waitMs: 0 }));
+  assert.deepEqual(lost, []);
+
+  c.time += 11 * MINUTE; // the run hangs, and another one takes the lock
+  const other = await Locks.acquire(state, ['backfill'], { ...c, waitMs: 0 });
+  await locks.renew();
+  assert.deepEqual(lost, ['backfill']);
+  await locks.release();
+  // The old run does not free the new lock.
+  await assert.rejects(Locks.acquire(state, ['backfill'], { ...c, waitMs: 0 }));
+  await other.release();
+});
+
+test('lock: a run that cannot reach the state store stops before its lock ends', async () => {
+  const { state } = setup();
+  const c = clock();
+  const lost: string[] = [];
+  const start = c.time;
+  const locks = await Locks.acquire(state, ['backfill'], { ...c, onLost: (name) => lost.push(name) });
+  state.readVersion = async () => {
+    throw new Error('no network');
+  };
+  while (lost.length === 0) {
+    c.time += 2 * MINUTE;
+    await locks.renew();
+  }
+  assert.ok(c.time - start < 10 * MINUTE);
+});
+
+test('log: the values of the secret settings do not reach the logs', () => {
+  const before = { ...process.env };
+  process.env.RPC_URL = 'https://rpc.test/v1/FAKEAPIKEY123/';
+  process.env.PGPASSWORD = 'pa"ss';
+  try {
+    const text = redact(JSON.stringify({ m: 'URL: https://rpc.test/v1/FAKEAPIKEY123 path /v1/FAKEAPIKEY123/ pw pa"ss' }));
+    assert.ok(!text.includes('FAKEAPIKEY123'), text);
+    assert.ok(!text.includes('pa\\"ss'), text);
+    JSON.parse(text);
+  } finally {
+    process.env = before;
+  }
+});

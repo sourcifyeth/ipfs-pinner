@@ -12,6 +12,7 @@
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { calculate } from '@filoz/synapse-core/piece';
+import { getPdpDataSet } from '@filoz/synapse-core/warm-storage';
 import { getDetailedDataSet, listDataSets } from 'filecoin-pin/core/data-set';
 import { checkUploadReadiness, executeUpload, getDownloadURL } from 'filecoin-pin/core/upload';
 import { calibration, initializeSynapse, mainnet, type SynapseSetupConfig } from 'filecoin-pin/core/synapse';
@@ -21,8 +22,8 @@ import { CID } from 'multiformats/cid';
 import pino from 'pino';
 import type { FinishedCar } from './car.js';
 import type { Network } from './config.js';
-import { log, sleep } from './log.js';
-import type { PieceCopy, UploadResult, Uploader } from './uploader.js';
+import { log, redact, sleep } from './log.js';
+import type { PieceCopy, Uploader } from './uploader.js';
 
 /**
  * Data set metadata. The SDK puts our pieces into the data set at each
@@ -31,6 +32,18 @@ import type { PieceCopy, UploadResult, Uploader } from './uploader.js';
 export const DATA_SET_METADATA = { source: process.env.DATA_SET_SOURCE || 'sourcify-ipfs-pinner' };
 
 const RETRIES = 3;
+/** Reads of the piece list after a removal, 30 seconds apart. */
+const REMOVAL_CHECKS = 10;
+
+/**
+ * Statuses of a piece that is still stored and paid. ONCHAIN_ORPHANED: the
+ * chain has the piece, but the provider's own list does not.
+ */
+export const KEPT_STATUSES = ['ACTIVE', 'ONCHAIN_ORPHANED'] as const;
+
+/** A data set that was terminated stays "live" for a time, but takes no pieces and ends soon. */
+export const isOpen = (dataSet: { isLive: boolean; pdpEndEpoch?: bigint }) =>
+  dataSet.isLive && (dataSet.pdpEndEpoch ?? 0n) === 0n;
 
 export function pinoLogger() {
   // Cloud Logging reads "severity".
@@ -38,6 +51,7 @@ export function pinoLogger() {
     level: process.env.LOG_LEVEL ?? 'info',
     messageKey: 'message',
     formatters: { level: (label) => ({ severity: label.toUpperCase() }) },
+    hooks: { streamWrite: redact },
   });
 }
 
@@ -123,23 +137,30 @@ export class FilecoinUploader implements Uploader {
     return Readable.toWeb(createReadStream(path)) as unknown as ReadableStream<Uint8Array>;
   }
 
-  /**
-   * Active copies of a piece in our live data sets at the configured
-   * providers, one per provider. A run that stopped after the upload and
-   * before its manifest write left such copies.
-   */
-  async findCopies(pieceCid: string): Promise<PieceCopy[]> {
-    const wanted = new Set(this.settings.providerIds.map(String));
-    const dataSets = await listDataSets(this.synapse, {
-      filter: (d) =>
-        d.isLive && d.metadata.source === DATA_SET_METADATA.source && wanted.has(String(d.provider?.id)),
+  /** Our data sets that still accept pieces, at every provider. */
+  private async ourDataSets() {
+    return await listDataSets(this.synapse, {
+      filter: (d) => isOpen(d) && d.metadata.source === DATA_SET_METADATA.source,
     });
+  }
+
+  async pieceCid(car: FinishedCar): Promise<string> {
+    return (await calculate(this.carStream(car.path))).toString();
+  }
+
+  /**
+   * One active copy per configured provider. Copies can exist without a
+   * manifest: a run can stop, or time out, after the provider added the piece.
+   */
+  async findCopies(pieceCid: string): Promise<{ copies: PieceCopy[]; missing: string[] }> {
+    const wanted = this.settings.providerIds.map(String);
     const copies = new Map<string, PieceCopy>();
-    for (const summary of dataSets) {
+    for (const summary of await this.ourDataSets()) {
+      const provider = summary.provider;
+      if (!provider || !wanted.includes(String(provider.id)) || copies.has(String(provider.id))) continue;
       const detail = await getDetailedDataSet(this.synapse, summary.dataSetId, { includePieces: true });
       const piece = (detail.pieces ?? []).find((p) => p.pieceCid === pieceCid && p.status === 'ACTIVE');
-      const provider = summary.provider;
-      if (!piece || !provider || copies.has(String(provider.id))) continue;
+      if (!piece) continue;
       copies.set(String(provider.id), {
         providerId: String(provider.id),
         dataSetId: String(summary.dataSetId),
@@ -147,22 +168,18 @@ export class FilecoinUploader implements Uploader {
         retrievalUrl: getDownloadURL(provider, pieceCid),
       });
     }
-    return [...copies.values()];
+    return { copies: [...copies.values()], missing: wanted.filter((id) => !copies.has(id)) };
   }
 
-  async upload(car: FinishedCar, name: string): Promise<UploadResult> {
+  async upload(car: FinishedCar, name: string, pieceCid: string): Promise<PieceCopy[]> {
     const root = CID.decode(car.root);
-    const expected = (await calculate(this.carStream(car.path))).toString();
-    const copies = await this.findCopies(expected);
-    let pieceCid: string | undefined = copies.length > 0 ? expected : undefined;
-    const stored = new Set(copies.map((c) => c.providerId));
-    let missing = this.settings.providerIds.filter((id) => !stored.has(id.toString()));
+    let { copies, missing } = await this.findCopies(pieceCid);
     if (copies.length > 0) {
       log.info('Piece is already stored at some providers', {
         name,
-        pieceCid: expected,
-        providers: [...stored],
-        missing: missing.map(String),
+        pieceCid,
+        providers: copies.map((c) => c.providerId),
+        missing,
       });
     }
     if (missing.length > 0) await this.ready(car.bytes);
@@ -173,61 +190,80 @@ export class FilecoinUploader implements Uploader {
         const result = await executeUpload(this.synapse, this.carStream(car.path), root, {
           logger: this.logger,
           contextId: name,
-          providerIds: missing,
+          providerIds: missing.map(BigInt),
           copies: missing.length,
           metadata: DATA_SET_METADATA,
           pieceMetadata: { name },
           ipniValidation: { enabled: true },
         });
-        if (result.pieceCid !== expected) {
-          throw new Error(`Piece CID ${result.pieceCid} differs from the computed ${expected}`);
-        }
-        pieceCid = result.pieceCid;
-        for (const copy of result.copies) {
-          if (!copies.some((c) => c.providerId === copy.providerId.toString())) copies.push(toCopy(copy));
+        if (result.pieceCid !== pieceCid) {
+          throw new Error(`Piece CID ${result.pieceCid} differs from the computed ${pieceCid}`);
         }
         for (const failed of result.failedAttempts) {
           log.warn('A provider did not store the piece', { name, providerId: failed.providerId, error: failed.error });
         }
         if (!result.ipniValidated) log.warn('IPNI did not confirm the CIDs yet', { name, pieceCid });
+        for (const copy of result.copies) {
+          if (!copies.some((c) => c.providerId === copy.providerId.toString())) copies.push(toCopy(copy));
+        }
+        missing = missing.filter((id) => !copies.some((c) => c.providerId === id));
       } catch (error) {
         log.warn('Upload attempt failed', { name, attempt, error: String(error) });
         // The attempt can fail after a provider added the piece (a timeout,
-        // for example). Count such copies, so the next attempt skips them.
-        for (const copy of await this.findCopies(expected).catch(() => [])) {
-          if (!copies.some((c) => c.providerId === copy.providerId)) copies.push(copy);
-        }
-        if (copies.length > 0) pieceCid = expected;
+        // for example). Such copies count, so the next attempt skips them.
+        // If this check fails too, stop: a blind retry could pay twice.
+        ({ copies, missing } = await this.findCopies(pieceCid));
       }
-      const stored = new Set(copies.map((c) => c.providerId));
-      missing = this.settings.providerIds.filter((id) => !stored.has(id.toString()));
     }
-    if (pieceCid === undefined || missing.length > 0) {
+    if (missing.length > 0) {
       throw new Error(`Upload of ${name}: no copy at providers ${missing.join(', ')} after ${RETRIES} attempts`);
     }
-    return { pieceCid, copies };
+    return copies;
+  }
+
+  /**
+   * The IDs of a piece that a data set still keeps on-chain and that are not
+   * scheduled for removal. Empty when the data set itself is gone.
+   */
+  private async keptPieceIds(dataSetId: bigint, pieceCid: string): Promise<bigint[]> {
+    if ((await getPdpDataSet(this.synapse.client, { dataSetId })) == null) {
+      log.warn('The data set is gone, and its pieces with it', { dataSetId });
+      return [];
+    }
+    const detail = await getDetailedDataSet(this.synapse, dataSetId, { includePieces: true });
+    return (detail.pieces ?? [])
+      .filter((p) => p.pieceCid === pieceCid && (KEPT_STATUSES as readonly string[]).includes(p.status))
+      .map((p) => p.pieceId);
   }
 
   async removePiece(pieceCid: string, copies: PieceCopy[]): Promise<string[]> {
-    // A data set can hold the same piece more than once (an upload that ran
-    // again after a stop). Remove every active piece ID with this piece CID.
+    // Look in all our data sets, not only in the listed copies: the
+    // configured providers can change, and a data set can hold a piece twice.
+    const dataSetIds = new Set(copies.map((c) => c.dataSetId));
+    for (const dataSet of await this.ourDataSets()) dataSetIds.add(String(dataSet.dataSetId));
+
     const transactions: string[] = [];
-    const dataSetIds = [...new Set(copies.map((c) => c.dataSetId))];
-    for (const dataSetId of dataSetIds) {
-      const detail = await getDetailedDataSet(this.synapse, BigInt(dataSetId), { includePieces: true });
-      const pieceIds = (detail.pieces ?? [])
-        .filter((p) => p.pieceCid === pieceCid && p.status === 'ACTIVE')
-        .map((p) => p.pieceId);
-      if (pieceIds.length === 0) {
-        log.warn('No active piece to remove', { dataSetId, pieceCid });
-        continue;
-      }
-      const context = await this.synapse.storage.createContext({ dataSetId: BigInt(dataSetId) });
+    for (const id of dataSetIds) {
+      const dataSetId = BigInt(id);
+      const pieceIds = await this.keptPieceIds(dataSetId, pieceCid);
+      if (pieceIds.length === 0) continue;
+      const context = await this.synapse.storage.createContext({ dataSetId });
       const hash = await context.deletePieces({ pieces: pieceIds });
-      await this.synapse.client.waitForTransactionReceipt({ hash, timeout: 600_000 });
+      const receipt = await this.synapse.client.waitForTransactionReceipt({ hash, timeout: 600_000 });
+      if (receipt.status !== 'success') {
+        throw new Error(`The removal of piece ${pieceCid} from data set ${id} failed on-chain (transaction ${hash})`);
+      }
+      // Trust the chain, not the transaction: read the piece again.
+      for (let check = 1; (await this.keptPieceIds(dataSetId, pieceCid)).length > 0; check++) {
+        if (check >= REMOVAL_CHECKS) {
+          throw new Error(`Piece ${pieceCid} is still active in data set ${id} after its removal (transaction ${hash})`);
+        }
+        await sleep(30_000);
+      }
       log.info('Scheduled the piece removal', { dataSetId, pieceCid, pieceIds, transaction: hash });
       transactions.push(hash);
     }
+    if (transactions.length === 0) log.info('No copy of the piece is left to remove', { pieceCid });
     return transactions;
   }
 }

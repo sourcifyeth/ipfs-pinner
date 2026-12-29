@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { listManifests, readEntries } from '../src/manifest.js';
-import { type Cursor, cursorKey, pin } from '../src/pin.js';
+import { type Cursor, RateLimiter, cursorKey, pin } from '../src/pin.js';
 import { buildFile, cidToString } from '../src/unixfs.js';
-import { PINNED_METADATA, addFixtureRows, config, reachable, setup, sha256 } from './helpers.js';
+import { PINNED_METADATA, addFixtureRows, config, pinnedMetadata, reachable, setup, sha256 } from './helpers.js';
 
 /** Every row that must be pinned, as "table/key" -> CID. */
 function expectedCids(source: ReturnType<typeof setup>['source']): Map<string, string> {
@@ -59,7 +59,7 @@ test('backfill: a second run uploads nothing', async () => {
   const second = await pin({ ...t, config: config({ mode: 'backfill' }) });
   assert.equal(second.cars.length, 0);
   assert.equal(second.rows, 0);
-  assert.equal(t.uploader.uploads, 1);
+  assert.equal(t.uploader.stored, 2);
   const cursor = await t.state.read<Cursor>(cursorKey('backfill'));
   assert.deepEqual(cursor?.done, { sources: true, compiled_contracts_metadata: true });
 });
@@ -79,11 +79,12 @@ test('backfill: CAR_MAX_FILES splits the rows, and each row is in exactly one CA
 test('a failed upload does not move the cursor, and the next run uploads the same rows', async () => {
   const t = setup();
   addFixtureRows(t.source);
-  t.uploader.failNext = 1;
+  t.uploader.down = new Set(['1', '2']);
   await assert.rejects(pin({ ...t, config: config({ mode: 'backfill' }) }));
   assert.equal(await t.state.read(cursorKey('backfill')), undefined);
   assert.equal((await listManifests(t.state)).length, 0);
 
+  t.uploader.down.clear();
   const result = await pin({ ...t, config: config({ mode: 'backfill' }) });
   assert.equal(result.cars.length, 1);
   const entries = await readEntries(t.state, result.cars[0]);
@@ -154,19 +155,50 @@ test('incremental: a pin request pins rows that changed without a new created_at
   assert.deepEqual(await t.state.list('pin/done/'), ['pin/done/repaired.json']);
 });
 
-test('a stop after the upload and before the manifest write does not store the piece twice', async () => {
+test('one provider is down for days: its piece is finished later, and new rows do not make a second piece', async () => {
   const t = setup();
-  addFixtureRows(t.source);
-  const writeBytes = t.state.writeBytes.bind(t.state);
-  t.state.writeBytes = async () => {
-    throw new Error('stopped before the manifest write');
-  };
-  await assert.rejects(pin({ ...t, config: config({ mode: 'backfill' }) }));
-  assert.equal(t.uploader.uploads, 1);
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z' });
+  t.source.add('sources', sha256('A'), 'A', '2026-02-01T00:00:00.000Z');
+  t.uploader.down = new Set(['2']);
+  await assert.rejects(pin({ ...t, config: settings }));
+  t.source.add('sources', sha256('B'), 'B', '2026-02-02T00:00:00.000Z');
+  await assert.rejects(pin({ ...t, config: settings }));
+  assert.equal((await t.uploader.pieces('1')).length, 1);
 
-  t.state.writeBytes = writeBytes;
-  const result = await pin({ ...t, config: config({ mode: 'backfill' }) });
-  assert.equal(result.cars.length, 1);
-  assert.equal(t.uploader.uploads, 1, 'the second run found the piece and did not store it again');
-  for (const provider of ['1', '2']) assert.equal((await t.uploader.pieces(provider)).length, 1);
+  t.uploader.down.clear();
+  const result = await pin({ ...t, config: settings });
+  assert.equal(result.cars.length, 2);
+  assert.deepEqual((await readEntries(t.state, result.cars[0])).map((e) => e.key), [sha256('A')]);
+  assert.deepEqual((await readEntries(t.state, result.cars[1])).map((e) => e.key), [sha256('B')]);
+  assert.equal(t.uploader.stored, 4);
+});
+
+test('incremental: a pin request respects CAR_MAX_FILES, and its keys can be uppercase', async () => {
+  const t = setup();
+  const keys: string[] = [];
+  for (let i = 0; i < 50; i++) {
+    const key = `abcdef00-0000-0000-0000-${String(i).padStart(12, '0')}`;
+    t.source.add('compiled_contracts_metadata', key, pinnedMetadata(`m${i}`), '2025-01-01T00:00:00.000Z');
+    keys.push(key.toUpperCase());
+  }
+  await t.state.write('pin/requests/r.json', { table: 'compiled_contracts_metadata', keys });
+  const settings = config({ mode: 'incremental', incrementalStart: '2026-01-01T00:00:00.000Z', carMaxFiles: 10 });
+  await pin({ ...t, config: settings });
+  assert.deepEqual((await listManifests(t.state)).map((m) => m.files), [10, 10, 10, 10, 10]);
+});
+
+test('read limit: time that an upload takes does not allow faster reads after it', async () => {
+  let time = 0;
+  const pauses: number[] = [];
+  const limiter = new RateLimiter(1000, () => time, async (ms) => {
+    pauses.push(ms);
+    time += ms;
+  });
+  for (let i = 0; i < 4; i++) {
+    await limiter.wait();
+    limiter.used(500); // 500 bytes at 1000 bytes per second: 500 ms
+    if (i === 1) time += 60_000; // an upload
+  }
+  await limiter.wait();
+  assert.deepEqual(pauses, [500, 500, 500]);
 });

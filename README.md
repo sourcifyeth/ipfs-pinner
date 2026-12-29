@@ -42,9 +42,15 @@ each file at `https://<provider>/ipfs/<cid>`, and announce every CID to IPNI
 6. The run writes a manifest (`manifests/<name>.json`: piece CID, copies,
    one entry per row with its CID) and then moves the cursor.
 
-The same row can be uploaded twice (a crash before the cursor write, or the
-overlap of the incremental and the backfill run). Equal content gives equal
-CIDs, so this costs a little storage and loses nothing.
+A run can stop at any point. Before each upload, `src/journal.ts` writes a
+pending record with the rows and the piece CID. The next run reads the same
+rows again, builds the same CAR file, and stores it only at providers that do
+not have it. If one of the rows changed or is gone, it removes the piece and
+starts again from the cursor. So each piece at a provider is known to the
+state store, and `unpin` finds it.
+
+A row can be in two CAR files (the overlap of the incremental and the backfill
+run). Equal content gives equal CIDs, so this costs a little storage.
 
 ## Modes
 
@@ -71,10 +77,18 @@ The `unpin` run then:
 
 1. ignores each key whose row still exists in the database (so a wrong request
    cannot remove live data),
-2. finds each CAR file that holds a removed row,
-3. builds and uploads a new CAR file from the other rows of that CAR file,
-4. schedules the removal of the old piece at both providers,
-5. moves the request to `unpin/done/` with the result.
+2. finishes or removes the uploads that an earlier run did not finish,
+3. finds each CAR file that holds a removed row,
+4. builds and uploads a new CAR file from the other rows of that CAR file,
+5. schedules the removal of the old piece in every data set, and reads the
+   chain again to confirm it. If another CAR file is the same piece (two rows
+   with the same text), the piece stays,
+6. moves the request to `unpin/done/` with the result.
+
+The run fails, and the request stays open, if no CAR file ever had one of the
+removed rows. This finds typing errors. If the key is correct (the pin rule
+skipped the row, or it was deleted before the daily run), add
+`"allowMissing": true` to the request.
 
 Copies that other IPFS nodes already fetched are out of our control.
 
@@ -82,12 +96,16 @@ Copies that other IPFS nodes already fetched are out of our control.
 
 The `monitor` run exits with code 1 and logs an ERROR line for each failed check:
 
+- there is at least one CAR file;
 - each CAR file has a copy at each provider in `PROVIDER_IDS`;
-- each copy's data set is live, and lists the piece as active;
+- each copy's data set is live and not terminated, and lists the piece as active;
+- no data set still has a piece that the unpin mode removed;
 - for a sample of files (always some from the newest CAR file): IPNI lists
   each provider for the CID, and each provider serves a block whose sha256
   matches the CID;
-- the incremental job made a CAR file in the last 3 days;
+- the cursor of the incremental job is not older than 3 days, and no upload
+  is unfinished for more than 2 days;
+- the owner wallet has at least `MIN_FIL`;
 - the Filecoin Pay deposit lasts at least `MIN_RUNWAY_DAYS`;
 - the session key's grants last at least `MIN_SESSION_DAYS`.
 
@@ -102,7 +120,7 @@ The `monitor` run exits with code 1 and logs an ERROR line for each failed check
 | `PROVIDER_IDS` | | comma-separated storage provider IDs, for example `4,9` |
 | `WALLET_ADDRESS` + `SESSION_KEY` | | production signing: a session key that can only create data sets, add pieces and schedule removals ([deploy/wallet-setup.md](deploy/wallet-setup.md)) |
 | `PRIVATE_KEY` | | test signing with the wallet key itself |
-| `RPC_URL` | public endpoint | Filecoin RPC endpoint |
+| `RPC_URL` | public endpoint | Filecoin RPC endpoint. Its value is removed from the logs, because it can hold an API key |
 | `DATA_SET_SOURCE` | `sourcify-ipfs-pinner` | tag of the data sets that hold the pieces |
 | `UPLOAD_DIR` | | if set, CAR files go to this folder (two fake providers) and nothing is uploaded |
 | `TABLES` | both | comma-separated list |
@@ -110,17 +128,21 @@ The `monitor` run exits with code 1 and logs an ERROR line for each failed check
 | `CAR_MAX_FILES` | 200000 | files per CAR file |
 | `CAR_MAX_BYTES` | 512 MiB | content bytes per CAR file |
 | `MAX_BYTES_PER_SECOND` | 0 (no limit) | read rate limit, for the backfill |
-| `LAG_MINUTES` | 15 | rows younger than this wait for the next run |
+| `LAG_MINUTES` | 60 | rows younger than this wait for the next run, because a row gets its `created_at` at the start of its transaction |
 | `MAX_RUN_MINUTES` | 0 (no limit) | the run uploads what it has and stops after this time |
 | `MONITOR_SAMPLE` | 20 | files that the monitor fetches |
 | `MIN_RUNWAY_DAYS` | 30 | monitor: minimum payment runway |
 | `MIN_SESSION_DAYS` | 30 | monitor: minimum session key validity |
+| `MIN_FIL` | 0.2 | monitor: minimum FIL in the owner wallet |
 | `FILECOIN_PIN_TELEMETRY_DISABLED` | | `true` stops the anonymous upload counts that Filecoin Pin sends to its team |
 
 State layout:
 
 ```
-cursors/incremental.json   cursors/backfill.json   cursors/unpin.json
+cursors/incremental.json   cursors/backfill.json
+locks/<mode>.json
+pending/<name>.json        pending/<name>.entries.json.gz    (uploads that are not finished)
+abandoned/<name>-<time>.entries.json.gz                      (rows of removed unfinished uploads)
 manifests/<name>.json      manifests/<name>.entries.json.gz
 unpin/requests/*.json      unpin/done/*.json
 pin/requests/*.json        pin/done/*.json      (rows that changed without a new created_at)

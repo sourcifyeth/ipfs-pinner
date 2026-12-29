@@ -26,11 +26,19 @@ export function config(overrides: Partial<Config> = {}): Config {
     monitorSample: 10,
     minRunwayDays: 30,
     minSessionDays: 30,
+    minFil: 0.2,
     ...overrides,
   };
 }
 
 export const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+
+/** A compilation id. */
+export const uuid = (n: number) => `${String(n).padStart(8, '0')}-0000-0000-0000-000000000000`;
+
+/** Metadata text that the pin rule accepts. */
+export const pinnedMetadata = (text: string) =>
+  JSON.stringify({ compiler: { version: '0.8.26+commit.8a97fa7a' }, language: 'Solidity', settings: {}, text });
 
 /** A fresh state folder, fake providers and an in-memory database. */
 export function setup() {
