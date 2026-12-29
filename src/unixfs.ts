@@ -166,3 +166,16 @@ export function cidToString(cid: Buffer): string {
   }
   return out;
 }
+
+/** Bytes of a CIDv0 from its text form. Throws on text that is not a CIDv0. */
+export function cidFromString(cid: string): Buffer {
+  let n = 0n;
+  for (const char of cid) {
+    const digit = BASE58.indexOf(char);
+    if (digit < 0) throw new Error(`Not a CIDv0: ${cid}`);
+    n = n * 58n + BigInt(digit);
+  }
+  const bytes = Buffer.from(n.toString(16).padStart(68, '0'), 'hex');
+  if (bytes.length !== 34 || cidToString(bytes) !== cid) throw new Error(`Not a CIDv0: ${cid}`);
+  return bytes;
+}
