@@ -1,18 +1,64 @@
 # Deploy on Google Cloud
 
-Replace the values in capitals. Use the region of the Cloud SQL instance, so
-that the database traffic has no network cost. Do the steps in
-[wallet-setup.md](wallet-setup.md) first.
+Do the steps in [wallet-setup.md](wallet-setup.md) first. Then run the blocks
+below from top to bottom, in one `bash` shell (in zsh, start `bash` first). Two
+values are not in this file: `INSTANCE`, the name of the Cloud SQL instance, and
+`DIGEST`, the digest of the image.
+
+## 1. Image
+
+The workflow `.github/workflows/image.yml` builds the image of `main` and
+pushes it to `ghcr.io/sourcifyeth/ipfs-pinner`. Its summary page shows the
+digest. Google Cloud reads the image through the Artifact Registry repository
+`ghcr`, a proxy of ghcr.io.
+
+## 2. Settings
+
+The region is the region of the Cloud SQL instance, so that the database
+traffic has no network cost.
 
 ```bash
 PROJECT=sourcify-project
-REGION=REGION_OF_CLOUD_SQL
-IMAGE=$REGION-docker.pkg.dev/$PROJECT/REPOSITORY/ipfs-pinner:latest
-SQL=PROJECT:REGION:INSTANCE
+REGION=europe-west1
+IMAGE=$REGION-docker.pkg.dev/$PROJECT/ghcr/sourcifyeth/ipfs-pinner:main@sha256:DIGEST
+SQL=$PROJECT:$REGION:INSTANCE
 BUCKET=sourcify-ipfs-pinner-state
 SA=ipfs-pinner@$PROJECT.iam.gserviceaccount.com
 gcloud config set project "$PROJECT"
+```
 
+## 3. Service account and secrets
+
+`ipfs-pinner-session-key` comes from step 4 of wallet-setup.md. The second
+command creates the password of the database user and does not show it.
+
+```bash
+gcloud iam service-accounts create ipfs-pinner --display-name="IPFS pinner"
+openssl rand -hex 24 | tr -d '\n' | gcloud secrets create ipfs-pinner-db-password --data-file=-
+```
+
+## 4. Database user
+
+Run [db-role.sql](db-role.sql) as a database admin (`psql ... -f db-role.sql`).
+Then set the password in the same psql login:
+
+```
+\password ipfs_pinner
+```
+
+psql asks for the password two times. On a Mac, this command copies it from
+Secret Manager to the clipboard:
+
+```bash
+gcloud secrets versions access latest --secret=ipfs-pinner-db-password | pbcopy
+```
+
+`\password` sends only a hash of the password, so the password is not in the
+database log. Clear the clipboard afterwards.
+
+## 5. Jobs and schedules
+
+```bash
 # create_job NAME MEMORY TIMEOUT SETTINGS
 # "^@^" makes "@" the separator, because PROVIDER_IDS has a comma. gcloud
 # accepts only one environment option per command, so all settings are in it.
@@ -20,7 +66,7 @@ create_job() {
   gcloud run jobs create "$1" --memory="$2" --task-timeout="$3" \
     --image="$IMAGE" --region="$REGION" --service-account="$SA" --max-retries=1 \
     --set-cloudsql-instances="$SQL" \
-    --set-env-vars="^@^PGHOST=/cloudsql/$SQL@PGDATABASE=sourcify@PGUSER=ipfs_pinner@STATE_BUCKET=$BUCKET@FILECOIN_NETWORK=mainnet@PROVIDER_IDS=ID1,ID2@WALLET_ADDRESS=0xOWNER@$4" \
+    --set-env-vars="^@^PGHOST=/cloudsql/$SQL@PGDATABASE=sourcify@PGUSER=ipfs_pinner@STATE_BUCKET=$BUCKET@FILECOIN_NETWORK=mainnet@PROVIDER_IDS=38,36@WALLET_ADDRESS=0x93b8822518495E9A376656DFd85EF925EC5B14ef@$4" \
     --set-secrets="PGPASSWORD=ipfs-pinner-db-password:latest,SESSION_KEY=ipfs-pinner-session-key:latest"
 }
 
@@ -36,7 +82,7 @@ gcloud storage buckets create "gs://$BUCKET" --location="$REGION"
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member="serviceAccount:$SA" --role=roles/storage.objectAdmin
 gcloud projects add-iam-policy-binding "$PROJECT" \
-  --member="serviceAccount:$SA" --role=roles/cloudsql.client
+  --member="serviceAccount:$SA" --role=roles/cloudsql.client --condition=None
 for SECRET in ipfs-pinner-db-password ipfs-pinner-session-key; do
   gcloud secrets add-iam-policy-binding "$SECRET" \
     --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
@@ -57,22 +103,33 @@ schedule_job ipfs-pinner-monitor "17 9,21 * * *"
 ```
 
 These commands start no upload. The two schedules start the daily job and the
-monitor job at their next time, so do step 1 of "Order" on the same day.
+monitor job at their next time.
+
+To give a new image to the jobs, set `IMAGE` to the new digest and run:
+
+```bash
+for JOB in ipfs-pinner ipfs-pinner-monitor ipfs-pinner-backfill ipfs-pinner-unpin; do
+  gcloud run jobs update "$JOB" --image="$IMAGE" --region="$REGION"
+done
+```
 
 If `RPC_URL` is set and holds an API key, store it in Secret Manager and pass
 it with `--set-secrets`, not with `--set-env-vars`.
 
 ## Order
 
-1. Run the metadata repair script of the Sourcify database
-   (`services/database/schema-updates/restore-compiler-metadata-text.mjs`) on
-   production first (argotorg/sourcify PR 3111, restore the compiler's metadata
-   text; not merged yet on 2026-12-29). Before it, some old metadata rows hold a changed text, and
-   the CID of a changed text does not match the hash in the bytecode.
-2. Run the daily job once. The first run only sets its cursor to the present:
+1. Run the daily job once. The first run uploads nothing: it only sets its
+   cursor to the present. This does not have to wait for step 2, because new
+   rows hold the compiler's exact text since the server release of 2026-12-21.
    ```bash
    gcloud run jobs execute ipfs-pinner --region="$REGION" --wait
    ```
+2. Before the backfill, the metadata repair script of the Sourcify database
+   (`services/database/schema-updates/restore-compiler-metadata-text.mjs`,
+   argotorg/sourcify PR 3111, restore the compiler's metadata text) must be
+   finished on production: its last dry run shows `fixed=0`. Before it, some
+   old metadata rows hold a changed text, and the CID of a changed text does
+   not match the hash in the bytecode.
 3. Start the backfill job. It covers every row that exists at that time, and
    it continues where it stopped, so start it again until its log says
    `"stopped":false`. The monitor job fails until the first CAR file is stored.
@@ -125,7 +182,7 @@ monitor fails for them.
 ## Rows that change without a new created_at
 
 The incremental job reads rows by `created_at`. Two writes change a row and
-keep their `created_at`: the repair script (step 1) and the private
+keep their `created_at`: the repair script (step 2 of "Order") and the private
 `replace-metadata` endpoint of the Sourcify server. After a run of the repair
 script before the backfill, nothing is needed. Otherwise, put the changed
 keys into a request, and the next daily run pins the new text:
@@ -140,11 +197,11 @@ A long request is split into several CAR files, like the backfill.
 ## Alerts
 
 Every job exits with a non-zero code on any error. The monitor job also exits
-with code 1 when a check fails. Create two alert policies in Cloud Monitoring:
+with code 1 when a check fails. Two alerts are needed:
 
-1. **A job failed.** Metric `run.googleapis.com/job/completed_execution_count`,
-   label `result=failed`, more than 0.
-2. **The monitor job did not run.** A job that never starts cannot fail, so
+1. **A job failed.** This alert exists: the policy `sourcify-cloud-run-job-fails`
+   reacts to every log line with `severity=ERROR` of any Cloud Run job.
+2. **The monitor job did not run.** Create this policy in Cloud Monitoring. A job that never starts cannot fail, so
    the first alert stays silent. The monitor runs twice a day, so 25 hours
    without a success is a fault. PromQL condition:
    ```
